@@ -38,7 +38,7 @@ GITHUB_API_MAX_PAGES = 30
 
 
 def run_git(args):
-    result = subprocess.run(args, capture_output=True, text=True)
+    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         print(f"⚠️ git command failed: {' '.join(args)}")
         print(result.stderr.strip())

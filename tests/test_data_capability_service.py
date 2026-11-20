@@ -999,6 +999,9 @@ def test_data_capability_api_paths_return_valid_contract() -> None:
             return overview_payload
 
     with tempfile.TemporaryDirectory() as temp_dir:
+        from src import auth
+
+        auth._auth_enabled = False
         client = TestClient(create_app(static_dir=Path(temp_dir)))
         with patch("api.v1.endpoints.data.DataCapabilityService", _Service):
             overview_response = client.get("/api/v1/data/overview")

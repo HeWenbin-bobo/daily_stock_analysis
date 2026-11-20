@@ -102,7 +102,10 @@ def ensure_no_tracked_claude_artifacts() -> None:
         ["git", "ls-files", "--", ".claude"],
         cwd=ROOT,
         capture_output=True,
+        # 中文文件名在 Windows 下会被 locale 解码器打断（GBK vs 仓库 UTF-8）
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     tracked = [line.strip() for line in result.stdout.splitlines() if line.strip()]

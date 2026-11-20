@@ -3373,7 +3373,7 @@ class TestAgentResearchEndpoint(unittest.IsolatedAsyncioTestCase):
             response = await agent_research(ResearchRequest(question="600519 风险"))
 
         self.assertFalse(response.success)
-        self.assertIn("timed out", response.error)
+        self.assertEqual(response.error, "深度研究超时，请稍后重试")
 
 
 class TestP1SemanticConvergence(unittest.TestCase):

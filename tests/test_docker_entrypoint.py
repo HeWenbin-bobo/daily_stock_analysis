@@ -268,7 +268,18 @@ def test_v2_dockerfile_provides_main_project_runtime_dirs() -> None:
     dockerfile = (REPO_ROOT / "update_version" / "Dockerfile").read_text(encoding="utf-8")
 
     assert "/app/data /app/logs /app/reports" in dockerfile
-    assert "/app/data" in dockerfile.split("DSA_WRITABLE_DIRS=")[1].split("\n")[0]
+    writable = dockerfile.split("DSA_WRITABLE_DIRS=")[1].split("\n")[0]
+    assert "/app/update_version/backend/data" in writable
+    assert "/app/data " not in writable
+
+
+def test_v2_dockerfile_keeps_shared_auth_read_only() -> None:
+    """只读认证目录不应被入口脚本误当成业务数据目录修复权限。"""
+    dockerfile = (REPO_ROOT / "update_version" / "Dockerfile").read_text(encoding="utf-8")
+    writable = dockerfile.split("DSA_WRITABLE_DIRS=")[1].split("\n")[0]
+    assert "/app/update_version/backend/data" in writable
+    assert "/app/data " not in writable
+    assert "DSA_AUTH_DATA_DIR=/app/data" in dockerfile
 
 
 def test_v2_dockerfile_installs_optuna_because_startup_imports_it() -> None:
@@ -304,17 +315,14 @@ def test_v2_compose_mounts_persistent_state_and_env() -> None:
     volumes = service["volumes"]
     assert "./backend/data:/app/update_version/backend/data" in volumes
     assert "./data:/app/update_version/data" in volumes
-    # 主项目数据库、密码哈希和签名会话密钥必须共用主应用数据卷；
-    # 扩展的 V4 业务库与 history 仍使用上面的独立卷，避免写竞争。
+    # 只有账户、会话与 CAPTCHA 共用主应用的只读认证目录；
+    # 主项目业务库必须留在扩展自己的可写卷，避免组合接口初始化时 500。
     assert "../data:/app/data:ro" in volumes
     assert not any(str(volume).endswith(":/app/data") for volume in volumes)
-    assert any(
-        item.startswith("DSA_AUTH_SERVICE_URL=http://host.docker.internal:")
-        for item in service["environment"]
-    )
-    assert "./reports:/app/reports" in volumes
-    assert service["environment"]
-    assert "DATABASE_PATH=/app/data/stock_analysis.db" in service["environment"]
+    assert "DSA_AUTH_DATA_DIR=/app/data" in service["environment"]
+    assert "DATABASE_PATH=/app/update_version/backend/data/stock_analysis.db" in service["environment"]
+    assert "V4_DB_PATH=/app/update_version/backend/data/v2_dev.db" in service["environment"]
+    assert "V4_HISTORY_PATH=/app/update_version/data/history.db" in service["environment"]
 
 
 def test_v2_compose_health_probe_matches_its_own_endpoint() -> None:

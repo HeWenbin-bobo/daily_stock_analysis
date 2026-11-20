@@ -239,6 +239,8 @@ def test_real_app_mount_requires_auth_and_accepts_a_signed_session(tmp_path, mon
     from api.app import create_app
     from src import auth
 
+    monkeypatch.setattr(auth, "_get_data_dir", lambda: tmp_path)
+    admin = auth.get_auth_service().ensure_superadmin("admin", "test-password")
     monkeypatch.setattr(auth, "_auth_enabled", True)
     monkeypatch.setattr(auth, "_session_secret", b"s" * 32)
     monkeypatch.setenv("STRATEGIES_DIR", str(STRATEGIES))
@@ -252,7 +254,7 @@ def test_real_app_mount_requires_auth_and_accepts_a_signed_session(tmp_path, mon
     assert response.json()["error"] == "unauthorized"
     mounted_client.cookies.set(auth.COOKIE_NAME, "invalid-session")
     assert mounted_client.post(url, json={"snapshot": SNAPSHOT}).status_code == 401
-    mounted_client.cookies.set(auth.COOKIE_NAME, auth.create_session())
+    mounted_client.cookies.set(auth.COOKIE_NAME, auth.create_user_session(admin.id))
     response = mounted_client.post(url, json={"snapshot": SNAPSHOT})
     assert response.status_code == 200
     assert response.json()["passed"] is True
