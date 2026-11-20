@@ -14,6 +14,15 @@ def accounts(tmp_path: Path, monkeypatch):
     return auth.get_auth_service()
 
 
+def test_auth_store_can_be_shared_without_sharing_the_business_database(tmp_path, monkeypatch):
+    shared = tmp_path / "shared-auth"
+    business = tmp_path / "extended-business"
+    monkeypatch.setenv("DSA_AUTH_DATA_DIR", str(shared))
+    monkeypatch.setenv("DATABASE_PATH", str(business / "stock_analysis.db"))
+    assert auth._get_data_dir() == shared
+    assert auth.get_auth_service().db_path == shared / "auth_accounts.db"
+
+
 def test_legacy_password_is_migrated_without_resetting_it(accounts):
     assert auth.set_initial_password("existing-password") is None
     assert auth.migrate_legacy_admin().username == "admin"

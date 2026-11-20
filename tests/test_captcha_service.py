@@ -1,4 +1,5 @@
 """Single-use, expiring and action-bound human verification challenges."""
+import base64
 from pathlib import Path
 
 import pytest
@@ -14,9 +15,26 @@ def captcha(tmp_path: Path) -> CaptchaService:
 def test_challenge_is_image_not_an_answer_disclosure(captcha):
     challenge = captcha.issue_for_test("login", "A2B3C")
     assert challenge.id
-    assert challenge.image.startswith("data:image/svg+xml;base64,")
+    assert challenge.image.startswith("data:image/png;base64,")
     assert "answer" not in challenge.image.lower()
     assert challenge.expires_in == 300
+
+
+def test_issued_challenge_does_not_carry_the_answer_in_extractable_text(captcha):
+    """A real challenge must be an image, not markup a script can read back.
+
+    The previous SVG renderer put every glyph in a ``<text>`` node, so a
+    three-line regex recovered the answer with 100% accuracy -- the human
+    check offered no protection at all. Decode whatever the service returns
+    and assert the answer string is not recoverable from it.
+    """
+    challenge = captcha.issue("login")
+    payload = challenge.image.split(",", 1)[1]
+    raw = base64.b64decode(payload)
+    assert b"<text" not in raw.lower()
+    assert b"<svg" not in raw.lower()
+    # PNG magic: the payload is rasterised, not a text document.
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_correct_answer_is_single_use_and_action_bound(captcha):

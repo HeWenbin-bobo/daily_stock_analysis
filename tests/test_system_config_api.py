@@ -71,6 +71,8 @@ class SystemConfigApiTestCase(unittest.TestCase):
         self.service = SystemConfigService(manager=self.manager)
         self._verify_session_patch = patch.object(system_config, "verify_session", return_value=True)
         self._verify_session_patch.start()
+        self.admin = auth.get_auth_service().ensure_superadmin("admin", "test-password")
+        self.admin_session = auth.create_user_session(self.admin.id)
 
     def tearDown(self) -> None:
         Config.reset_instance()
@@ -86,10 +88,9 @@ class SystemConfigApiTestCase(unittest.TestCase):
             os.environ["DATABASE_PATH"] = self._orig_database_path
         self.temp_dir.cleanup()
 
-    @staticmethod
-    def _build_request(cookies: dict[str, str] | None = None) -> SimpleNamespace:
+    def _build_request(self, cookies: dict[str, str] | None = None) -> SimpleNamespace:
         return SimpleNamespace(
-            cookies=cookies if cookies is not None else {system_config.COOKIE_NAME: "valid-session-token"}
+            cookies=cookies if cookies is not None else {system_config.COOKIE_NAME: self.admin_session}
         )
 
     def _rewrite_env(self, *lines: str) -> None:

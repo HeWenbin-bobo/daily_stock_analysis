@@ -109,13 +109,15 @@ def _allow_env_backup_access(request: Request) -> None:
 
     from api.deps import require_superadmin
 
-    require_superadmin(request)
-    return
-
-    raise EnvBackupAccessDenied(
-        status_code=401,
-        message="System config backup requires a valid admin session",
-    )
+    try:
+        require_superadmin(request)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise EnvBackupAccessDenied(
+                status_code=401,
+                message="System config backup requires a valid admin session",
+            ) from exc
+        raise
 
 
 def _raise_env_backup_access_error(exc: EnvBackupAccessDenied) -> None:

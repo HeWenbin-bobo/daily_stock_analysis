@@ -2,16 +2,16 @@
 """Server-generated, single-use human verification challenges."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import base64
 import hashlib
 import hmac
+import io
 import secrets
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
-from html import escape
 from pathlib import Path
 
 
@@ -77,19 +77,38 @@ class CaptchaService:
                 "INSERT INTO captcha_challenges VALUES (?, ?, ?, ?, NULL)",
                 (challenge_id, self._answer_hash(answer), action, now + self.TTL_SECONDS),
             )
-        letters = "".join(
-            f'<text x="{24 + index * 30}" y="48" transform="rotate({(-8 + index * 4) % 16 - 8} {24 + index * 30} 48)" '
-            f'font-size="30" font-family="monospace" font-weight="700" fill="hsl({190 + index * 18} 70% 38%)">{escape(char)}</text>'
-            for index, char in enumerate(answer)
-        )
-        svg = (
-            '<svg xmlns="http://www.w3.org/2000/svg" width="190" height="64" viewBox="0 0 190 64" role="img" aria-label="人机校验图片">'
-            '<rect width="190" height="64" rx="10" fill="#eef5fb"/>'
-            '<path d="M0 20 Q50 0 95 28 T190 22 M0 50 Q55 26 110 50 T190 42" stroke="#9bb7ce" fill="none"/>'
-            f'{letters}</svg>'
-        )
-        encoded = base64.b64encode(svg.encode()).decode("ascii")
-        return CaptchaChallenge(challenge_id, f"data:image/svg+xml;base64,{encoded}", self.TTL_SECONDS)
+        return CaptchaChallenge(challenge_id, self._render_png(answer), self.TTL_SECONDS)
+
+    @staticmethod
+    def _render_png(answer: str) -> str:
+        """Rasterise the glyphs; never return markup that spells the answer.
+
+        An SVG built from ``<text>`` nodes looks like an image to the browser
+        but is a plain string to any script that reads the data URI back, so
+        the challenge could be solved without looking at it. Rendering to PNG
+        makes the answer reachable only by reading pixels.
+        """
+        from PIL import Image, ImageDraw, ImageFont
+
+        width, height = 190, 64
+        image = Image.new("RGB", (width, height), "#eef5fb")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=30)
+        for index, char in enumerate(answer):
+            # Per-glyph colour and vertical offset break simple template matching.
+            draw.text(
+                (18 + index * 32, 12 + (index * 5) % 11),
+                char,
+                font=font,
+                fill=(20 + index * 34 % 120, 60 + index * 21 % 90, 110),
+                stroke_width=1,
+            )
+        for offset in range(0, width, 37):
+            draw.line((offset, 0, offset - 28, height), fill="#9bb7ce", width=1)
+            draw.line((offset, height - 1, offset + 34, 0), fill="#b9cfdf", width=1)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=True)
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
     @staticmethod
     def _answer_hash(answer: str) -> str:
@@ -106,7 +125,7 @@ class CaptchaService:
                 "INSERT INTO captcha_challenges VALUES (?, ?, ?, ?, NULL)",
                 (challenge_id, self._answer_hash(answer), action, now + self.TTL_SECONDS),
             )
-        return CaptchaChallenge(challenge_id, "data:image/svg+xml;base64,dGVzdA==", self.TTL_SECONDS)
+        return CaptchaChallenge(challenge_id, "data:image/png;base64,dGVzdA==", self.TTL_SECONDS)
 
     def verify(self, challenge_id: str, answer: str, action: str) -> None:
         if not challenge_id or not answer:
