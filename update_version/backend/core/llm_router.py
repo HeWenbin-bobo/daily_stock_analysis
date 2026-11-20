@@ -497,7 +497,8 @@ def get_usage_summary(user_id: Optional[str] = None, days: int = 30) -> Dict[str
     try:
         cur = conn.cursor()
         since = time.time() - days * 86400
-        if user_id:
+        # ★ Round 18：同 audit —— "" 是 '' 桶不是"全表"。
+        if user_id is not None:
             cur.execute(
                 """SELECT provider, COUNT(*), SUM(total_tokens), SUM(cost_cny)
                    FROM llm_usage WHERE user_id=? AND created_at>=? GROUP BY provider""",

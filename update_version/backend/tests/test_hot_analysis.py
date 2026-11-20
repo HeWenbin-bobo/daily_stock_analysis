@@ -1253,7 +1253,7 @@ class TestMarketReviewService:
         _mod = _svc()
         _compute_signals = (_mod._compute_signals)
         signals = _compute_signals(
-            {"advance_ratio": 80, "limit_diff": 150},
+            {"advance_ratio": 80, "limit_diff": 150, "total": 5000},
             {"上证指数": {"change_pct": 1.5}, "深证成指": {"change_pct": 1.0}, "创业板指": {"change_pct": 0.5}},
         )
         assert signals["score"] >= 70
@@ -1264,7 +1264,7 @@ class TestMarketReviewService:
         _mod = _svc()
         _compute_signals = (_mod._compute_signals)
         signals = _compute_signals(
-            {"advance_ratio": 15, "limit_diff": -50},
+            {"advance_ratio": 15, "limit_diff": -50, "total": 5000},
             {"上证指数": {"change_pct": -1.5}, "深证成指": {"change_pct": -1.0}, "创业板指": {"change_pct": -2.0}},
         )
         assert signals["score"] < 40
@@ -1275,7 +1275,7 @@ class TestMarketReviewService:
         _render_markdown = (_mod._render_markdown)
         payload = {
             "review_date": "2026-07-28",
-            "signals": {"score": 75, "tag": "偏暖", "advice": "可进攻", "reason": "70%"},
+            "signals": {"available": True, "score": 75, "tag": "偏暖", "advice": "可进攻", "reason": "70%"},
             "breadth": {"advance": 70, "decline": 20, "flat": 10, "advance_ratio": 70.0,
                         "limit_up": 10, "limit_down": 2, "limit_diff": 8, "total_turnover_yi": 3000},
             "indices": {"上证指数": {"price": 3500, "change_pct": 0.5, "open": 3490, "high": 3510, "low": 3480, "turnover": 5000}},
@@ -1801,23 +1801,34 @@ class TestE2E_HTTP_Stack:
              "成交量": 2e6, "成交额": 3e7, "最高": 12.9, "最低": 12.7, "今开": 12.85, "总市值": 0},
         ])
 
-        def fake_spot():
-            return mock_df
+        # ★ 实现已改为走扩展的 fetch_quotes_bulk（并发 + 缓存），
+        #   不再经 akshare。这里 mock 该函数的返回值，**契约断言保持不变**：
+        #   返回的 code 必须带市场前缀（sh/sz/bj）。
+        from core import data_source as _ds
 
-        # monkeypatch akshare.stock_zh_a_spot
+        def fake_bulk(codes, parallel=True, budget_seconds=None):
+            out = {}
+            for c in codes:
+                # 模拟适配器返回带前缀的代码
+                pfx = {"6": "sh", "0": "sz", "9": "bj"}.get(c[0] if c else "", "")
+                code = f"{pfx}{c}" if pfx and not c.lower().startswith(("sh","sz","bj")) else c
+                row = next((r for r in mock_df.to_dict("records") if r["代码"] == code), None)
+                out[c] = None if row is None else {
+                    "code": row["代码"], "name": row["名称"], "price": row["最新价"],
+                    "change_pct": row["涨跌幅"], "volume": row["成交量"],
+                    "amount": row["成交额"], "high": row["最高"], "low": row["最低"],
+                    "open": row["今开"],
+                }
+            return out
+
         import sys
-        import types
-        ak_mod = types.SimpleNamespace(stock_zh_a_spot=fake_spot)
-        # Inject as if it were akshare module
-        saved = sys.modules.get("akshare")
-        sys.modules["akshare"] = ak_mod
+        saved = getattr(_ds, "fetch_quotes_bulk", None)
+        _ds.fetch_quotes_bulk = fake_bulk
         try:
             r = self.client.get("/api/v1/hot-analysis/market-data?codes=600519,000001,920000")
         finally:
             if saved is not None:
-                sys.modules["akshare"] = saved
-            else:
-                sys.modules.pop("akshare", None)
+                _ds.fetch_quotes_bulk = saved
 
         assert r.status_code == 200, r.text
         body = r.json()
@@ -1839,17 +1850,21 @@ class TestE2E_HTTP_Stack:
         ])
 
         import sys
-        import types
-        ak_mod = types.SimpleNamespace(stock_zh_a_spot=lambda: mock_df)
-        saved = sys.modules.get("akshare")
-        sys.modules["akshare"] = ak_mod
+        from core import data_source as _ds
+        saved = getattr(_ds, "fetch_quotes_bulk", None)
+        def _fake_bulk(codes, parallel=True, budget_seconds=None):
+            return {
+                c: {"code": "sh600519", "name": "贵州茅台", "price": 1320.0,
+                    "change_pct": 2.36, "volume": 0, "amount": 0,
+                    "high": 0, "low": 0, "open": 0}
+                for c in codes
+            }
+        _ds.fetch_quotes_bulk = _fake_bulk
         try:
             r = self.client.get("/api/v1/hot-analysis/market-data?codes=sh600519")
         finally:
             if saved is not None:
-                sys.modules["akshare"] = saved
-            else:
-                sys.modules.pop("akshare", None)
+                _ds.fetch_quotes_bulk = saved
         assert r.status_code == 200
         items = r.json()["items"]
         assert len(items) == 1

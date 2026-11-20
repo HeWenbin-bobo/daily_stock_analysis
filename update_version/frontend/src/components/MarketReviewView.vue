@@ -243,8 +243,12 @@ function fmtYi(v: unknown): string {
 }
 
 const signalScore = computed(() => {
-  const s = (latest.value?.signals as { score?: number } | undefined)?.score ?? 0
-  return Number(s)
+  // ★ 探索模式修复：无数据时后端 score=null，不能退化成 "0 / 100"（会被读成
+  //   "极度看空"）。保留 null 让模板显示「数据不足」。
+  const s = (latest.value?.signals as { score?: number | null } | undefined)?.score
+  if (s === null || s === undefined) return null
+  const n = Number(s)
+  return Number.isFinite(n) ? n : null
 })
 const signalTag = computed(() => (latest.value?.signals as { tag?: string } | undefined)?.tag || '—')
 const signalAdvice = computed(() => (latest.value?.signals as { advice?: string } | undefined)?.advice || '')
@@ -490,7 +494,8 @@ const conceptLoseColumns = buildSectorColumns(false, '概念')
           <div style="flex: 1">
             <div style="font-size: 12px; color: var(--text-secondary)">盘面信号</div>
             <div style="font-size: 22px; font-weight: bold; color: var(--accent)">
-              {{ signalScore }} / 100（{{ signalTag }}）
+              <template v-if="signalScore === null">数据不足（{{ signalTag }}）</template>
+              <template v-else>{{ signalScore }} / 100（{{ signalTag }}）</template>
             </div>
             <div style="font-size: 13px; color: #475569; margin-top: 4px">
               <strong>建议：</strong>{{ signalAdvice }}

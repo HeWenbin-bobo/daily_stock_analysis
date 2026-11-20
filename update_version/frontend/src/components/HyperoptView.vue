@@ -111,7 +111,10 @@ const running = ref(false)
 const applying = ref(false)
 const runs = ref<any[]>([])
 const detail = ref<any>(null)
-const userId = ref('')
+import { useAccount } from '../composables/useAccount'
+
+const { currentUser } = useAccount()
+const userId = computed(() => currentUser.value?.id ?? '')
 
 const lossOptions = [
   { label: 'sharpe（默认）', value: 'sharpe' },
@@ -179,13 +182,13 @@ async function onRun() {
   running.value = true
   try {
     const { data } = await httpLong.post('/backtest/hyperopt', {
-      user_id: userId.value || 'api_test_user',
+      user_id: userId.value,
       strategy_id: strategyId.value,
       symbol: symbol.value,
       epochs: epochs.value,
       loss_fn: lossFn.value,
     })
-    message.success(`优化完成！run_id=${data.run_id}，best_loss=${Number(data.best_loss).toFixed(4)}，样本外收益=${data.oos_metrics?.total_return_pct ?? '-'}%${data.oos_no_trades ? ' ⚠️ 样本外 0 笔交易！策略可能过拟合，请勿直接应用！' : ''}`, { duration: 8000 })
+    message.success(`优化完成！run_id=${data.run_id}，实际 ${data.n_trials ?? '?'} 轮${data.early_stopped ? `（早停，请求 ${data.requested_epochs} 轮）` : ''}，best_loss=${Number(data.best_loss).toFixed(4)}，样本外收益=${data.oos_metrics?.total_return_pct ?? '-'}%${data.oos_no_trades ? ' ⚠️ 样本外 0 笔交易！策略可能过拟合，请勿直接应用！' : ''}`, { duration: 8000 })
     detail.value = data
     await loadRuns()
   } catch (e: any) {
@@ -222,7 +225,7 @@ async function onApply() {
   applying.value = true
   try {
     const { data } = await http.post(`/backtest/hyperopt/runs/${detail.value.id}/apply`, {
-      user_id: userId.value || 'api_test_user',
+      user_id: userId.value,
     })
     message.success(`已应用：最优参数 #${data.strategy_id} 策略已更新 ${data.backup_hint || ''}`, { duration: 8000 })
     await loadStrategies()  // 刷新策略下拉（DSL 已变）

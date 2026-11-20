@@ -45,6 +45,8 @@ LIMITS: Dict[str, Tuple[int, int]] = {
     #   烧掉大量额度；hyperopt 更是 CPU 密集（最多 5000 epochs）。
     "/api/v2/deep-research": (3, 60),                # 深度研究 3 次/分钟（LLM 重）
     "/api/v2/backtest/hyperopt": (2, 60),            # 参数优化 2 次/分钟（CPU 重）
+    "/api/v2/backtest/strategies/compile": (5, 60),  # ★ Round 17：LLM 编译 5 次/分钟（烧 token）
+    "/api/v2/settings/llm/test": (10, 60),           # ★ Round 17：LLM 连接测试 10 次/分钟（烧 token）
     "/api/v2/technical/llm-insight": (5, 60),        # AI 解读 5 次/分钟（LLM）
     "/api/v2/technical/indicators": (60, 60),        # 指标计算 60 次/分钟（纯计算）
     "/api/v2/technical/peak-trough": (60, 60),       # 波峰波谷 60 次/分钟（纯计算）
@@ -103,15 +105,29 @@ def check_limit(ip: str, endpoint: str) -> Tuple[bool, int]:
         return True, 0
 
 
+def _trusts_forwarded_for() -> bool:
+    """是否采信 X-Forwarded-For。
+
+    认 ``TRUST_X_FORWARDED_FOR``（主应用与 .env.example 用的名字）为主，
+    同时保留旧的 ``TRUST_PROXY`` 兼容。此前扩展只读 TRUST_PROXY，用户照着
+    文档设了 TRUST_X_FORWARDED_FOR=true 之后，限流仍把全站当成代理自身的
+    IP —— 一个桶被所有人共用，而用户以为自己配好了。
+    """
+    for name in ("TRUST_X_FORWARDED_FOR", "TRUST_PROXY"):
+        if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
+
+
 def get_client_ip(request) -> str:
     """从 FastAPI Request 拿客户端 IP。
 
     ★ Round 4 修复：默认不信任 X-Forwarded-For，避免攻击者伪造 IP 绕过限流桶。
-    仅当 TRUST_PROXY=1 时才读取 XFF，且取**最右（最靠近服务端）的可信 IP**
-    — 标准做法是从右往左跳过所有 XFF 中不可信段。
+    开启信任后读取 XFF，且取**最右（最靠近服务端）的那一跳** —— 最右侧由
+    反代自己写入，攻击者无法在最右端塞自己的 IP。
     """
     peer_ip = request.client.host if request.client else "unknown"
-    if os.environ.get("TRUST_PROXY", "").lower() not in ("1", "true", "yes"):
+    if not _trusts_forwarded_for():
         return peer_ip
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:

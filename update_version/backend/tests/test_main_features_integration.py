@@ -71,6 +71,40 @@ def test_portfolio_p0_account_crud_and_snapshot(client):
     snap = r.json()
     assert snap["account_count"] >= 1
 
+    # 入金后现金必须回正（P0 组合域之前没有暴露 cash-ledger，买入只能把现金
+    # 压成负数，扩展页面看到 -100,000 却无法补入金）
+    r = client.post("/api/v2/portfolio-p0/cash-ledger", json={
+        "account_id": account["id"], "event_date": "2026-10-08",
+        "direction": "in", "amount": 200000.0, "note": "测试入金",
+    })
+    assert r.status_code == 200, r.text
+
+    r = client.get("/api/v2/portfolio-p0/snapshot", params={"account_id": account["id"]})
+    assert r.status_code == 200
+    assert r.json()["total_cash"] > 0, "入金后现金仍为负"
+
+    # 入金方向非法 → 400
+    r = client.post("/api/v2/portfolio-p0/cash-ledger", json={
+        "account_id": account["id"], "event_date": "2026-10-08",
+        "direction": "sideways", "amount": 1.0,
+    })
+    assert r.status_code == 400
+
+    # 数值上限护栏：与主项目 PortfolioCashLedgerCreateRequest(amount<=1e12)、
+    # PortfolioTradeCreateRequest(quantity<=1e12 / price<=1e9) 对齐，
+    # 防止天文数字污染持仓统计。
+    r = client.post("/api/v2/portfolio-p0/cash-ledger", json={
+        "account_id": account["id"], "event_date": "2026-10-08",
+        "direction": "in", "amount": 1e15,
+    })
+    assert r.status_code == 400, "资金流水 amount 未做上限护栏"
+    r = client.post("/api/v2/portfolio-p0/trades", json={
+        "account_id": account["id"], "symbol": "600519",
+        "trade_date": "2026-10-09", "side": "buy",
+        "quantity": 1e15, "price": 1.0,
+    })
+    assert r.status_code == 400, "交易 quantity 未做上限护栏"
+
     # 列表包含新账户
     r = client.get("/api/v2/portfolio-p0/accounts")
     assert r.status_code == 200

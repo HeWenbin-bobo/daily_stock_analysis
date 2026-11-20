@@ -6,8 +6,10 @@
 - 60s TTL + LRU 内存缓存（maxsize 保护内存）
 - 健康度结果 5s 进程内缓存（避免每次 fetch 都走 SQLite）
 """
+import re
 import time
 import logging
+import contextvars
 import threading
 import os
 from collections import OrderedDict
@@ -283,7 +285,9 @@ class BaostockAdapter(DataSourceAdapter):
                 change_pct = (price - prev_close) / prev_close * 100 if prev_close else 0.0
                 self.record_success()
                 return {
-                    "code": code, "name": code,
+                    "code": code,
+                    # baostock 无名称字段：用解析器补，查不到就留空（不要填 code）
+                    "name": _lookup_stock_name(code) or "",
                     "price": price, "change_pct": round(change_pct, 2),
                     "open": float(last[1] or 0), "high": float(last[2] or 0), "low": float(last[3] or 0),
                     "volume": float(last[5] or 0), "amount": float(last[6] or 0),
@@ -357,10 +361,138 @@ class BaostockAdapter(DataSourceAdapter):
 
 
 # ============================================================================
+# Finnhub 适配器（美股日 K 兜底）
+# ============================================================================
+# 移植自 stock_analysis/v1/backend/services/us_alternate_fetchers.py：
+# 这是本仓库内唯一的美股独立数据源（主项目只有 AlphaVantage），
+# v1 退役前必须先把这条能力接进来。
+#
+# 设计约束（与 v1 一致）：
+#   - 未配置 FINNHUB_API_KEY 时适配器自我禁用，绝不让分析链失败
+#   - 只支持日线；周/月线仍走原链路
+#   - 只接受美股代码，A 股/港股路径完全不变
+#   - 任何网络/解析失败返回空列表，由 fallback 链继续
+_FINNHUB_BASE_URL = "https://finnhub.io/api/v1"
+_FINNHUB_TIMEOUT = float(os.environ.get("FINNHUB_TIMEOUT", "15"))
+# Finnhub 免费档 60 calls/min，留出间隔避免触发限流
+_FINNHUB_MIN_INTERVAL = float(os.environ.get("FINNHUB_MIN_INTERVAL", "0.3"))
+
+_US_SYMBOL_PATTERN = None
+
+
+def _is_us_symbol(code: str) -> bool:
+    """判断是否是美股代码（1-5 个字母，可带 . 或 - 后缀，如 BRK.B）。
+
+    与 `_is_plausible_ashare_code` 互斥：6 位纯数字一律按 A 股处理。
+    """
+    global _US_SYMBOL_PATTERN
+    if _US_SYMBOL_PATTERN is None:
+        import re
+
+        _US_SYMBOL_PATTERN = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
+    c = (code or "").strip().upper()
+    if not c or c.isdigit():
+        return False
+    return bool(_US_SYMBOL_PATTERN.match(c))
+
+
+def _http_get_json(url: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Any:
+    """最小 HTTP GET → JSON。独立成函数以便测试替换，不引入 requests 依赖。"""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    query = urllib.parse.urlencode(params or {})
+    full = f"{url}?{query}" if query else url
+    with urllib.request.urlopen(full, timeout=timeout) as resp:  # noqa: S310 - 固定 https 主机
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class FinnhubAdapter(DataSourceAdapter):
+    """美股日 K 兜底源。未配置 key 时静默跳过。"""
+
+    def __init__(self):
+        super().__init__("finnhub")
+        self._last_call = 0.0
+
+    def is_configured(self) -> bool:
+        return bool((os.environ.get("FINNHUB_API_KEY") or "").strip())
+
+    def is_available(self) -> bool:
+        return self.is_configured() and super().is_available()
+
+    def fetch_quote(self, code: str) -> Optional[Dict[str, Any]]:
+        """Finnhub 的 quote 接口是独立端点；当前只移植 K 线能力，行情返回 None。"""
+        return None
+
+    def _throttle(self) -> None:
+        elapsed = time.time() - self._last_call
+        if elapsed < _FINNHUB_MIN_INTERVAL:
+            time.sleep(_FINNHUB_MIN_INTERVAL - elapsed)
+        self._last_call = time.time()
+
+    def fetch_kline(self, code: str, period: str = "daily", days: int = 120) -> List[Dict[str, Any]]:
+        if not self.is_configured():
+            logger.debug("Finnhub 未配置 FINNHUB_API_KEY，跳过")
+            return []
+        if period != "daily":
+            # 周期聚合交给既有链路；这里只提供原始日线
+            return []
+        if not _is_us_symbol(code):
+            return []
+
+        symbol = code.strip().upper()
+        now = int(time.time())
+        params = {
+            "symbol": symbol,
+            "resolution": "D",
+            "from": now - int(days) * 86400,
+            "to": now,
+            "token": os.environ["FINNHUB_API_KEY"].strip(),
+        }
+        try:
+            self._throttle()
+            data = _http_get_json(f"{_FINNHUB_BASE_URL}/stock/candle", params, _FINNHUB_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 兜底源失败不能打断主链
+            kind = _classify_exc(exc)
+            logger.warning("Finnhub 请求失败 (%s): %s", code, kind)
+            self.record_failure(kind)
+            return []
+
+        if not isinstance(data, dict) or data.get("s") != "ok" or not data.get("c"):
+            logger.info("Finnhub 无数据 (%s): s=%s", code, (data or {}).get("s"))
+            return []
+
+        try:
+            from datetime import datetime
+
+            bars = [
+                {
+                    "date": datetime.fromtimestamp(ts).strftime("%Y-%m-%d"),
+                    "open": _f(o),
+                    "high": _f(h),
+                    "low": _f(low),
+                    "close": _f(close),
+                    "volume": _f(vol),
+                }
+                for ts, o, h, low, close, vol in zip(
+                    data["t"], data["o"], data["h"], data["l"], data["c"], data["v"]
+                )
+            ]
+        except (KeyError, TypeError) as exc:
+            logger.warning("Finnhub 响应结构异常 (%s): %s", code, exc)
+            return []
+
+        self.record_success()
+        return bars
+
+
+# ============================================================================
 # 数据源注册
 # ============================================================================
 _ADAPTERS: Dict[str, DataSourceAdapter] = {}
-_FALLBACK_ORDER = ["akshare", "baostock"]  # 优先 akshare，失败用 baostock
+# akshare/baostock 只覆盖 A 股；finnhub 是美股专用兜底（无 key 时自动跳过）。
+_FALLBACK_ORDER = ["akshare", "baostock", "finnhub"]
 _lock = Lock()
 
 
@@ -372,6 +504,8 @@ def _get_adapter(name: str) -> Optional[DataSourceAdapter]:
                     _ADAPTERS[name] = AkshareAdapter()
                 elif name == "baostock":
                     _ADAPTERS[name] = BaostockAdapter()
+                elif name == "finnhub":
+                    _ADAPTERS[name] = FinnhubAdapter()
                 else:
                     return None
             except Exception as e:
@@ -494,6 +628,88 @@ _data_source_fallback_total = 0
 # ★ 本轮修复(M-mock)：mock 回退触发次数（所有真实源都失败时的合成数据次数），
 #   与 fallback_total 区分：fallback 是真实源之间切换，mock 是所有真实源都不可用。
 _data_source_mock_total = 0
+# ★ 探索模式修复(降级不可诊断)：记录**最近一次**所有源都失败的原因。
+#   实测容器里 32 个放弃线程占满上限后，三个源全被跳过，接口静默返回合成
+#   K 线；界面只说"沙箱环境"，把运维指向错误方向（真实原因是线程上限）。
+#   这里只保留最后一个原因，成功后清空，用于 /data/health 与降级响应。
+# ★ 改成上下文隔离：原来是进程级单值，两个并发请求会互相覆盖 ——
+#   A 请求失败记录原因 → B 请求成功清空 → A 的响应里 mock_reason 变空。
+#   用 ContextVar 让每个线程/asyncio 任务各有自己的值，语义仍是
+#   「当前上下文最近一次全源失败原因」。
+_last_source_error: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "last_source_error", default=""
+)
+
+
+def last_source_error() -> str:
+    """当前上下文最近一次所有数据源都失败的原因（成功后清空）。"""
+    return _last_source_error.get()
+
+
+# 凭据类 query 参数：异常文本里出现即脱敏
+_SECRET_PARAM_RE = re.compile(
+    r"(token|api[_-]?key|apikey|access[_-]?token|sendkey|send_key|key|"
+    r"secret|password|passwd|pwd|authorization|signature)"
+    r"(=)[^&\s\"']+",
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """把 URL/文本里的凭据参数值替换成 ***，保留参数名便于排障。
+
+    ★ 安全审查(信息泄露)：Finnhub 的 API key 走 query（``?token=``），
+      urllib/requests 的异常文本会带完整 URL，直接落日志或回给前端就是凭据泄漏。
+    """
+    if not text:
+        return ""
+    return _SECRET_PARAM_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", str(text))
+
+
+def safe_error_text(exc: Any, limit: int = 200) -> str:
+    """给最终用户看的错误摘要：分类 + 脱敏，绝不含凭据/原始 URL。
+
+    ★ 安全审查(信息泄露)：端点里大量 `f"...{str(e)[:200]}"` 会把上游异常
+      原样回给调用方。上游异常常带完整 URL（Finnhub 的 key 就在 query 里）。
+      统一走这里：只回类别（timeout / http_401 / connection ...）。
+    """
+    kind = _classify_exc(exc)
+    return _redact_secrets(kind)[:limit]
+
+
+def _classify_exc(exc: Any) -> str:
+    """把上游异常收敛成固定类别，避免把原始文本（可能含凭据/内网地址）透出。"""
+    text = _redact_secrets(str(exc))
+    low = text.lower()
+    if "abandoned upstream calls" in low:
+        return "ceiling"
+    if isinstance(exc, TimeoutError) or "timed out" in low or "timeout" in low:
+        return "timeout"
+    if "http error 401" in low or "unauthorized" in low:
+        return "http_401"
+    if "http error 403" in low or "forbidden" in low:
+        return "http_403"
+    if "http error 429" in low or "too many requests" in low:
+        return "http_429"
+    if "http error 5" in low:
+        return "http_500"
+    if "name or service not known" in low or "getaddrinfo" in low or "nodename" in low:
+        return "dns"
+    if ("connection" in low or "remote end closed" in low or "remotedisconnected" in low
+            or "connection aborted" in low or "connection refused" in low
+            or "errno 111" in low or "reset by peer" in low or "broken pipe" in low):
+        return "connection"
+    if "expecting value" in low or "json" in low and "decode" in low:
+        return "bad_payload"
+    return "unknown"
+
+
+def _record_source_error(reason: str) -> None:
+    _last_source_error.set(_redact_secrets(reason or "")[:300])
+
+
+def _clear_source_error() -> None:
+    _last_source_error.set("")
 
 
 def get_data_source_metrics() -> Dict[str, int]:
@@ -555,6 +771,32 @@ _abandoned: list = []
 _abandoned_lock = threading.Lock()
 
 
+def abandoned_summary() -> Dict[str, Any]:
+    """按 label 聚合当前被放弃的上游调用。
+
+    ``call_with_timeout`` 超时后把 worker 丢成 daemon 线程，线程仍占着上游连接
+    （每条 1~2 个 fd）。上限（``_MAX_ABANDONED_THREADS``）是防 fd 被打穿的
+    保护，**不该调高** —— 但到顶时只报一个总数，运维看不出是谁在拖。
+
+    这里按 label 分组，配合 ``/data/health`` 的 ``abandoned_by_label``
+    可以直接定位到「akshare 日线挂了 20 个」而不是「32 个不明调用」。
+    """
+    with _abandoned_lock:
+        _abandoned[:] = [t for t in _abandoned if t.is_alive()]
+        live = list(_abandoned)
+    by_label: Dict[str, int] = {}
+    for item in live:
+        label = getattr(item, "_ds_label", None) or "unknown"
+        by_label[label] = by_label.get(label, 0) + 1
+    total = len(live)
+    return {
+        "total": total,
+        "by_label": by_label,
+        "limit": _MAX_ABANDONED_THREADS,
+        "headroom": max(0, _MAX_ABANDONED_THREADS - total),
+    }
+
+
 def call_with_timeout(fn: Callable[[], Any], timeout: float, label: str) -> Any:
     """在 daemon 线程里跑 ``fn``，超过 ``timeout`` 秒就放弃并抛 TimeoutError。
 
@@ -599,6 +841,11 @@ def call_with_timeout(fn: Callable[[], Any], timeout: float, label: str) -> Any:
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
+        # 记 label 供 abandoned_summary() 聚合（thread 对象允许挂自定义属性）
+        try:
+            thread._ds_label = label  # type: ignore[attr-defined]
+        except Exception:
+            pass
         with _abandoned_lock:
             _abandoned.append(thread)
         raise TimeoutError(f"{label} timed out after {timeout}s")
@@ -665,6 +912,19 @@ def fetch_quotes_bulk(
     else:
         for c in unique_codes:
             result[c] = fetch_quote_with_fallback(c)
+
+    # ★ 跨线程修复：`fetch_quote_with_fallback` 在 worker 线程里记录降级原因，
+    #   而 `_last_source_error` 是 ContextVar —— 主线程读不到子线程写的值。
+    #   这里在**调用方线程**汇总各 quote 自带的 degrade_reason 并重新记录，
+    #   让 /data/health 与端点层能拿到真实原因（而不是兜底的"数据源不可用"）。
+    reasons = []
+    for q in result.values():
+        if isinstance(q, dict) and q.get("source") == "mock":
+            r = q.get("degrade_reason")
+            if r:
+                reasons.append(str(r))
+    if reasons:
+        _record_source_error("; ".join(sorted(set(reasons))))
     return result
 
 
@@ -683,15 +943,28 @@ def fetch_kline_with_fallback(
     if cache_key is None:
         cache_key = f"kline:{code}:{period}:{days}"
     # ★ 迭代2 修复(M4 一致性)：明显无效代码返回空（不再生成合成 K 线），与 fetch_quote 行为一致
-    if not _is_plausible_ashare_code(code):
+    # ★ 美股放行：`_is_plausible_ashare_code` 只认 6 位 A 股数字，会把 AAPL 这类
+    #   代码整条链拦掉。美股走 finnhub 兜底，因此这里对美股代码单独放行。
+    is_us = _is_us_symbol(code)
+    if not is_us and not _is_plausible_ashare_code(code):
         logger.info("fetch_kline invalid code, returning empty: %r", code)
         return []
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
-    for src in _FALLBACK_ORDER:
+    # 美股只由 finnhub 提供；A 股链路完全不变，避免 akshare 对 AAPL 做无效请求。
+    chain = ["finnhub"] if is_us else _FALLBACK_ORDER
+    failures: List[str] = []
+    for src in chain:
         adapter = _get_adapter(src)
         if adapter is None:
+            continue
+        # 未配置的可选源（如没有 FINNHUB_API_KEY）不算"故障"，跳过即可。
+        # 注意只能看"是否配置"，不能用 is_available()：后者还包含历史健康度，
+        # 会把"暂时不健康但已配置"的源也跳过，等于永久熔断。
+        is_configured = getattr(adapter, "is_configured", None)
+        if callable(is_configured) and not is_configured():
+            logger.debug("skip unconfigured source %s", src)
             continue
         try:
             # ★ 探索期修复(异动监控停摆)：baostock / akshare 的 K 线接口可能
@@ -703,7 +976,11 @@ def fetch_kline_with_fallback(
                 f"{src} kline",
             )
         except Exception as e:
-            logger.warning("fetch_kline via %s failed: %s", src, e)
+            # ★ 安全审查(信息泄露)：只记录"源 + 类别"，不记录原始异常文本。
+            #   Finnhub 的 key 在 query 里，urllib 异常会带完整 URL。
+            err_kind = _classify_exc(e)
+            logger.warning("fetch_kline via %s failed: %s", src, err_kind)
+            failures.append(f"{src}: {err_kind}")
             # ★ 探索期修复(熔断对超时失效)：同 fetch_quote —— 超时在调用方
             #   线程抛出，适配器内部的 record_failure 永远执行不到，健康面板
             #   因此把一直超时的源显示成 100% 健康。只在超时路径补记。
@@ -711,15 +988,33 @@ def fetch_kline_with_fallback(
                 adapter.record_failure(str(e)[:200])
             continue
         if result:
+            _clear_source_error()
             _cache_set(cache_key, result, cache_ttl)
             return result
+        # 适配器对未知代码会「安静地」返回空列表，既不抛异常也不报错。若只把
+        # 异常记进 failures，全链失败时 reason 就只剩「no adapter available」，
+        # 看板上会显示成「没有任何数据源可用」——而实际是每个源都拒绝了这个
+        # 代码。这一条让降级原因能区分「源挂了」与「这个代码没数据」。
+        failures.append(f"{src}: empty")
     # ★ Round 7：mock fallback — sandbox / 网络受限环境保证可视化不空白
-    # ★ 本轮修复(M-mock)：递增 _data_source_mock_total 计数器，
-    #   让 /metrics 或 /health 能观察到"系统正在用假数据"。
+    # ★ 美股例外：`_mock_kline` 生成的是 A 股形态的合成数据，给美股编造行情
+    #   会让看板显示不存在的价格。美股取不到就返回空，由调用方展示"无数据"。
+    if is_us:
+        logger.info("No US source returned data for %s, returning empty", code)
+        _record_source_error("; ".join(failures) or "no US source available")
+        return []
     global _data_source_mock_total
     _data_source_mock_total += 1
-    logger.info("All kline sources failed for %s, returning mock data", code)
-    return _mock_kline(code, days, period)
+    reason = "; ".join(failures) or "no adapter available"
+    _record_source_error(reason)
+    logger.warning("All kline sources failed for %s, returning mock data (%s)", code, reason)
+    mock = _mock_kline(code, days, period)
+    # 把原因挂在 mock 载荷上，端点/UI 可据此说明"为什么是合成数据"
+    try:
+        mock.degrade_reason = reason
+    except AttributeError:  # pragma: no cover - _MockKlineList 支持属性
+        pass
+    return mock
 
 
 _PERIOD_DAYS_PER_BAR: Dict[str, int] = {
@@ -799,6 +1094,32 @@ class _MockKlineList(list):
     pass
 
 
+def _lookup_stock_name(code: str) -> Optional[str]:
+    """查股票中文名；查不到返回 None（**绝不**回退成 code）。
+
+    baostock 不提供名称，旧实现把 code 填进 name —— 同一块行情在 akshare
+    可用时显示「贵州茅台」、降级后显示「600519」，用户看起来像没拿到数据。
+    这里按需调用主项目的名称解析器（带缓存），失败就返回 None 让调用方留空。
+    """
+    try:
+        import importlib
+        mod = importlib.import_module("src.services.name_to_code_resolver")
+        entry = mod.lookup_stock_by_code(str(code))
+        if not entry:
+            return None
+        # 返回的是 dataclass（Stock(code=..., name=..., market=...)）或 dict，
+        # 直接 str(entry) 会得到整段 repr（实测拿到的就是 "Stock(code='600519'...)"）。
+        if isinstance(entry, dict):
+            name = entry.get("name") or entry.get("stock_name")
+        else:
+            name = getattr(entry, "name", None)
+        name = str(name).strip() if name else ""
+        # 再兜一层：名称等于代码说明解析器没给出真名
+        return name if name and name != str(code) else None
+    except Exception:
+        return None
+
+
 def _mock_quote(code: str) -> Dict[str, Any]:
     """合成 mock 行情（sandbox 环境用）"""
     seed = sum(ord(c) for c in code)
@@ -848,12 +1169,15 @@ def fetch_quote_with_fallback(code: str) -> Optional[Dict[str, Any]]:
     if not _is_plausible_ashare_code(code):
         logger.info("fetch_quote invalid code, returning None: %r", code)
         return None
+    failures: List[str] = []
     for src in _FALLBACK_ORDER:
         adapter = _get_adapter(src)
         if adapter is None:
+            failures.append(f"{src}: no adapter")
             continue
         if not adapter.is_available() and src == _FALLBACK_ORDER[0]:
             logger.info("Skipping unhealthy primary source %s", src)
+            failures.append(f"{src}: unhealthy")
             continue
         try:
             # ★ E2E 修复：akshare 等 quote 接口可能无内部超时地挂起（实测热力图
@@ -864,7 +1188,9 @@ def fetch_quote_with_fallback(code: str) -> Optional[Dict[str, Any]]:
                 f"{src} quote",
             )
         except Exception as e:
-            logger.warning("fetch_quote via %s failed: %s", src, e)
+            err_kind = _classify_exc(e)
+            failures.append(f"{src}: {err_kind}")
+            logger.warning("fetch_quote via %s failed: %s", src, err_kind)
             # ★ 探索期修复(熔断对超时失效)：适配器自己在 try/except 里调
             #   record_failure，但超时是**调用方线程**抛的 —— 那个被抛弃的
             #   daemon 线程永远走不到 record_failure。实测 baostock 在日志里
@@ -878,13 +1204,26 @@ def fetch_quote_with_fallback(code: str) -> Optional[Dict[str, Any]]:
         if result is not None:
             if src != _FALLBACK_ORDER[0]:
                 _data_source_fallback_total += 1
+            # 成功就清空降级原因 —— 与 kline 路径对称，否则旧的失败原因会一直挂到
+            # 下次失败，health 面板显示"正在降级"而实际早已恢复。
+            _clear_source_error()
             return result
+    # ★ 本轮修复(假数据不可诊断)：quote 路径此前既不收集失败原因、也不写
+    #   `_record_source_error`，导致 /data/health 的 last_error 恒为空 ——
+    #   前端拿到 22.47 元的"茅台"却没有任何"这是合成数据"的线索。
+    reason = "; ".join(failures) or "no adapter available"
+    _record_source_error(reason)
     # ★ 本轮修复(M-mock)：递增 _data_source_mock_total 计数器，
     #   让 /metrics 或 /health 能观察到"系统正在用假数据"。
     global _data_source_mock_total
     _data_source_mock_total += 1
-    logger.info("All data sources failed for %s, returning mock quote", code)
-    return _mock_quote(code)
+    logger.info("All data sources failed for %s, returning mock quote (%s)", code, reason)
+    mock = _mock_quote(code)
+    try:
+        mock["degrade_reason"] = reason
+    except Exception:
+        pass
+    return mock
 
 
 # ============================================================================
@@ -991,9 +1330,29 @@ def get_health_report() -> Dict[str, Any]:
         rows = [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
+    # 「未配置」与「配置了但一直失败」在处理上完全不同：前者跳过即可，后者
+    # 才需要排障。健康表只存调用计数（没调用过就不存在），所以配置态要按
+    # fallback 链单独铺一遍，否则刚部署、还没请求过的源在面板上直接消失。
+    seen = {row.get("source_name") for row in rows}
+    for name in _FALLBACK_ORDER:
+        if name not in seen:
+            rows.append({
+                "source_name": name, "success_count": 0, "failure_count": 0,
+                "last_success_at": None, "last_failure_at": None,
+            })
+    for row in rows:
+        adapter = _get_adapter(row.get("source_name"))
+        probe = getattr(adapter, "is_configured", None)
+        row["configured"] = bool(probe()) if callable(probe) else True
+    abandoned = abandoned_summary()
     return {
         "sources": rows,
         "primary": _FALLBACK_ORDER[0],
         "fallback_chain": _FALLBACK_ORDER,
         "cache": cache_stats(),
+        # 最近一次全源失败的原因：空串表示当前没有降级
+        "last_error": last_source_error(),
+        "abandoned_calls": abandoned["total"],
+        "abandoned_limit": _MAX_ABANDONED_THREADS,
+        "abandoned_by_label": abandoned["by_label"],
     }

@@ -8,6 +8,7 @@
 - 排行榜（按总收益率）
 """
 from contextlib import contextmanager
+import math
 import time
 import json
 import logging
@@ -59,6 +60,27 @@ _BENCHMARK_CODE = "sh.000300"
 MAX_INITIAL_CAPITAL = 1e12
 
 
+def _coerce_finite_number(value, field: str, *, integer: bool = False):
+    """把下单数量/价格归一为有限数值；list/dict/NaN/inf/不可解析 → ValueError(400)。
+
+    ★ Round 17：`quantity=[100]` 这类输入在 `<= 0` 处抛 TypeError，
+      端点只捕获 ValueError → 500。这里统一在比较前转成数值。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{field} 必须是数值")
+    try:
+        num = float(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} 必须是数值")
+    if not math.isfinite(num):
+        raise ValueError(f"{field} 必须是有限数值")
+    if integer:
+        if isinstance(num, float) and not num.is_integer():
+            raise ValueError(f"{field} 必须是整数股数")
+        num = int(num)
+    return num
+
+
 # ============================================================================
 # 账户管理
 # ============================================================================
@@ -101,7 +123,8 @@ def list_accounts(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         cur = conn.cursor()
         sql = "SELECT * FROM paper_account"
         params: list = []
-        if user_id:
+        # ★ Round 18：同 audit —— "" 是 '' 桶不是"全表"。
+        if user_id is not None:
             sql += " WHERE user_id=?"
             params.append(user_id)
         sql += " ORDER BY created_at DESC"
@@ -437,6 +460,11 @@ def place_order(
     """
     if side not in ("buy", "sell"):
         raise ValueError(f"side 必须是 buy/sell，got {side}")
+    # ★ Round 17：quantity/price 传 list/dict 时，`<=` 抛 TypeError → 端点接不住成 500。
+    #   先转数值，非法类型/非有限值（NaN/inf）统一 400。
+    quantity = _coerce_finite_number(quantity, "quantity", integer=True)
+    if price is not None:
+        price = _coerce_finite_number(price, "price")
     if quantity <= 0:
         raise ValueError("quantity 必须 > 0")
     # ★ 探索期修复：与 portfolio.add_holding 对齐的上限护栏（防天文数字订单污染账本）

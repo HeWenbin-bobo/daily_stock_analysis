@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -31,6 +32,118 @@ from modules.technical_analysis import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/technical", tags=["technical"])
+
+# 搜索：上限与 v1 对齐（v1 的 SEARCH_Q_MAX_LENGTH=50 / SEARCH_STOCKS_LIMIT=20）
+SEARCH_LIMIT = 20
+SEARCH_QUERY_MAX_LENGTH = 50
+
+
+def _load_name_resolver():
+    """加载主项目的名称解析器（A/HK/US + 拼音/模糊）。
+
+    复用而不是抄 v1 的内置名称表：主项目那份会按需从 AkShare 扩充全量 A 股，
+    覆盖面比 v1 的 ~100 行内置表大得多。加载失败时由调用方降级为空结果。
+    """
+    import importlib
+    import sys as _sys
+
+    main_root = Path(__file__).resolve().parents[3]
+    v4_snap = {
+        n: m for n, m in _sys.modules.items()
+        if (n == "src" or n.startswith("src."))
+        and "update_version" in str(getattr(m, "__file__", "") or "")
+    }
+    while str(main_root) in _sys.path:
+        _sys.path.remove(str(main_root))
+    _sys.path.insert(0, str(main_root))
+    for n in list(v4_snap):
+        del _sys.modules[n]
+    try:
+        mod = importlib.import_module("src.services.name_to_code_resolver")
+    finally:
+        _sys.modules.update(v4_snap)
+    return mod.resolver_name_to_code_list, mod.lookup_stock_by_code
+
+
+def _iter_stock_db():
+    """遍历主项目本地代码库 (code, name)。
+
+    主项目的解析器只认完整代码，v1 还支持 `6005` 这类前缀；这里直接读它暴露的
+    ``stockDB`` 补齐前缀匹配。不可用时返回空迭代器。
+    """
+    try:
+        import importlib
+        import sys as _sys
+
+        main_root = Path(__file__).resolve().parents[3]
+        v4_snap = {
+            n: m for n, m in _sys.modules.items()
+            if (n == "src" or n.startswith("src."))
+            and "update_version" in str(getattr(m, "__file__", "") or "")
+        }
+        while str(main_root) in _sys.path:
+            _sys.path.remove(str(main_root))
+        _sys.path.insert(0, str(main_root))
+        for n in list(v4_snap):
+            del _sys.modules[n]
+        try:
+            mod = importlib.import_module("src.services.name_to_code_resolver")
+        finally:
+            _sys.modules.update(v4_snap)
+        db = getattr(mod, "stockDB", {}) or {}
+        return iter(list(db.items()))
+    except Exception as exc:  # noqa: BLE001 - 前缀搜索是增强项
+        logger.warning("stockDB unavailable: %s", exc)
+        return iter(())
+
+
+@router.get("/search")
+def search_stocks(q: str = Query(""), request: Request = None):
+    """股票搜索：代码前缀、中文名、拼音均可。
+
+    移植自 stock_analysis/v1 的 ``GET /api/stocks/search``。v1 用内置名称表，
+    这里复用主项目解析器以获得全量 A 股覆盖。
+    """
+    _require_rate_limit(request, "/api/v2/technical/search")
+    query = (q or "").strip()
+    if not query:
+        return {"items": []}
+    if len(query) > SEARCH_QUERY_MAX_LENGTH:
+        raise HTTPException(400, f"搜索词过长（上限 {SEARCH_QUERY_MAX_LENGTH} 字符）")
+
+    try:
+        resolver_list, lookup = _load_name_resolver()
+    except Exception as exc:  # noqa: BLE001 - 解析器不可用不应 500
+        logger.warning("name resolver unavailable: %s", exc)
+        return {"items": []}
+
+    items: List[Dict[str, Any]] = []
+    try:
+        # 纯代码形态优先精确命中，避免被名称模糊匹配淹没
+        by_code = lookup(query)
+        if by_code is not None:
+            items.append({"code": by_code.code, "name": by_code.name, "market": by_code.market})
+        # 代码前缀（v1 支持 `6005` → 600519/600036…），主项目解析器不提供
+        query_upper = query.upper()
+        if query_upper.isalnum():
+            for code, name in _iter_stock_db():
+                if not code.upper().startswith(query_upper):
+                    continue
+                entry = {"code": code, "name": name,
+                         "market": "us" if code.isalpha() else ("hk" if code.startswith("0") and len(code) == 5 else "a")}
+                if entry not in items:
+                    items.append(entry)
+                if len(items) >= SEARCH_LIMIT:
+                    break
+        for stock in resolver_list(query):
+            entry = {"code": stock.code, "name": stock.name, "market": stock.market}
+            if entry not in items:
+                items.append(entry)
+    except Exception as exc:  # noqa: BLE001 - 搜索是辅助功能，失败降级
+        logger.warning("stock search failed for %r: %s", query, exc)
+        return {"items": []}
+
+    return {"items": items[:SEARCH_LIMIT]}
 
 
 def _get_kline(code: str, period: str, days: int) -> List[Dict[str, Any]]:
@@ -69,6 +182,21 @@ def _parse_int(value: Any, default: int, lo: int, hi: int, name: str) -> int:
     return n
 
 
+def _parse_code(value: Any) -> str:
+    """统一的股票代码校验：必填 + 长度上限。
+
+    `/data/kline` 与 `/data/quote` 已加 `max_length=32`（Query 约束），但这些
+    payload 端点手写取值，同样缺上限：300 字符的代码会一路拼进上游 URL。
+    合法代码最长 10 位（600519.SH），32 足够宽松。
+    """
+    code = str(value or "").strip()
+    if not code:
+        raise HTTPException(400, "code 必填")
+    if len(code) > 32:
+        raise HTTPException(400, "code 过长（上限 32 字符）")
+    return code
+
+
 @router.post("/peak-trough")
 def peak_trough(payload: Dict[str, Any], request: Request):
     """波峰波谷分析。
@@ -76,9 +204,7 @@ def peak_trough(payload: Dict[str, Any], request: Request):
     payload: {code, period?, days?, window?}
     """
     _require_rate_limit(request, "/api/v2/technical/peak-trough")
-    code = str(payload.get("code") or "").strip()
-    if not code:
-        raise HTTPException(400, "code 必填")
+    code = _parse_code(payload.get("code"))
     period = str(payload.get("period") or "daily")
     if period not in VALID_PERIODS:
         raise HTTPException(400, f"period 非法（可用: {', '.join(VALID_PERIODS)}）")
@@ -105,12 +231,13 @@ def peak_trough(payload: Dict[str, Any], request: Request):
 
     if ds.is_mock_payload(kline):
         result["is_mock"] = True
+        result["mock_reason"] = getattr(kline, "degrade_reason", "") or ds.last_source_error()
     return result
 
 
 @router.get("/indicators")
 def indicators(
-    code: str,
+    code: str = Query(..., max_length=32),
     indicator: str = Query("MACD", pattern="^(MACD|BOLL|KDJ)$"),
     period: str = Query("daily"),
     days: int = Query(120, ge=10, le=1000),
@@ -134,6 +261,7 @@ def indicators(
     result["period"] = period
     if ds.is_mock_payload(kline):
         result["is_mock"] = True
+        result["mock_reason"] = getattr(kline, "degrade_reason", "") or ds.last_source_error()
     return result
 
 
@@ -144,9 +272,7 @@ def llm_insight(payload: Dict[str, Any], request: Request):
     payload: {code, period?, days?, window?, extra_prompt?}
     """
     _require_rate_limit(request, "/api/v2/technical/llm-insight")
-    code = str(payload.get("code") or "").strip()
-    if not code:
-        raise HTTPException(400, "code 必填")
+    code = _parse_code(payload.get("code"))
     period = str(payload.get("period") or "daily")
     if period not in VALID_PERIODS:
         raise HTTPException(400, f"period 非法（可用: {', '.join(VALID_PERIODS)}）")

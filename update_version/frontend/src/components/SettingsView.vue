@@ -238,7 +238,7 @@ onMounted(load)
         配置存储在本机 <n-text code>backend/data/llm_settings.json</n-text>（权限 600）。
       </n-alert>
       <n-alert type="warning" :show-icon="true" :bordered="false">
-        已通过环境变量设置的字段优先级低于此处保存的值；留空某字段表示不修改它。
+        已通过环境变量设置的字段优先于此处保存的值；留空某字段表示不修改它。
       </n-alert>
     </n-card>
 

@@ -38,9 +38,9 @@ def _ensure_environment() -> None:
 
     env_file = os.getenv("ENV_FILE", "").strip()
     load_dotenv(env_file or _MAIN_ROOT / ".env", override=False)
-    # The extended app has its own V4_DB_PATH, but auth belongs to the main app.
-    # Never let its backend/data default create a second signing key.
-    os.environ.setdefault("DATABASE_PATH", str(_MAIN_ROOT / "data" / "stock_analysis.db"))
+    # Account data can be mounted read-only without making the extended business
+    # database read-only as well.
+    os.environ.setdefault("DSA_AUTH_DATA_DIR", str(_MAIN_ROOT / "data"))
     # Keep the main root available for src.auth's lazy `from src.config` imports.
     # backend/app.py and hot_analysis loaders temporarily reorder sys.path, so
     # this must be idempotent and run before every authentication decision.
@@ -195,8 +195,6 @@ def install_auth_routes(app) -> None:
         ("POST", "settings"),
         ("GET", "users"),
         ("POST", "users"),
-        ("POST", "users/{path}"),
-        ("DELETE", "users/{path}"),
     ):
         async def forward(request: Request, auth_path: str = path) -> Response:
             return await proxy_auth_request(request, auth_path)
@@ -204,6 +202,19 @@ def install_auth_routes(app) -> None:
         router.add_api_route(
             f"/api/v1/auth/{path}", forward, methods=[method], include_in_schema=False
         )
+
+    @router.api_route(
+        "/api/v1/auth/users/{user_id}/{action}",
+        methods=["POST"], include_in_schema=False,
+    )
+    async def forward_user_action(user_id: str, action: str, request: Request) -> Response:
+        if action not in {"active", "password"}:
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+        return await proxy_auth_request(request, f"users/{quote(user_id, safe='')}/{action}")
+
+    @router.delete("/api/v1/auth/users/{user_id}", include_in_schema=False)
+    async def forward_user_delete(user_id: str, request: Request) -> Response:
+        return await proxy_auth_request(request, f"users/{quote(user_id, safe='')}")
 
     @router.get("/login", include_in_schema=False)
     async def login_page(request: Request):
@@ -222,7 +233,9 @@ class SharedAuthMiddleware(BaseHTTPMiddleware):
         _ensure_environment()
         auth = load_shared_auth()
         if not is_auth_enabled():
-            # Retain the legacy, explicitly unauthenticated local mode.
+            # Ordinary legacy APIs may retain header-based compatibility, but
+            # privileged settings use a separate fail-closed guard below.
+            request.state.current_user = None
             request.state.user_id = request.headers.get("X-User-Id") or None
             return await call_next(request)
 

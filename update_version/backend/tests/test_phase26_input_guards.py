@@ -48,6 +48,34 @@ def test_place_order_still_rejects_non_positive_quantity() -> None:
 
 
 # ---------------------------------------------------------------------------
+# place_order non-numeric quantity/price (Round 17)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("bad_qty", [[100], {"n": 100}, "abc", float("nan"), float("inf"), True, None])
+def test_place_order_rejects_non_numeric_quantity(bad_qty) -> None:
+    """quantity 传 list/dict/NaN/inf 等，`<= 0` 抛 TypeError → 端点 500。须 400(ValueError)。"""
+    with pytest.raises(ValueError, match="quantity"):
+        pt.place_order(1, "600519", "buy", bad_qty, price=100.0)
+
+
+def test_place_order_rejects_fractional_shares() -> None:
+    with pytest.raises(ValueError, match="quantity 必须是整数股数"):
+        pt.place_order(1, "600519", "buy", 9.5, price=100.0)
+
+
+@pytest.mark.parametrize("bad_price", [[100], "xyz", float("nan"), float("inf")])
+def test_place_order_rejects_non_numeric_price(bad_price) -> None:
+    with pytest.raises(ValueError, match="price"):
+        pt.place_order(1, "600519", "buy", 10, price=bad_price)
+
+
+def test_place_order_accepts_numeric_string_quantity() -> None:
+    """数字字符串（前端表单常见）应被接受为股数。"""
+    # 只验证通过校验进入后续账户检查；account 1 不存在 → ValueError 账户不存在
+    with pytest.raises(ValueError, match="账户 1 不存在"):
+        pt.place_order(1, "600519", "buy", "100", price=100.0)
+
+
+# ---------------------------------------------------------------------------
 # DSL normalization
 # ---------------------------------------------------------------------------
 def test_normalize_dsl_accepts_numeric_strings() -> None:

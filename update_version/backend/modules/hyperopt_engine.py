@@ -206,6 +206,10 @@ def _build_search_space(dsl: Dict[str, Any]) -> List[Dict[str, Any]]:
                 rng = _PERIOD_RANGES.get(ind)
                 if rng:
                     add(f"{list_name}.{i}.period", rng[0], rng[1], "int")
+            if "compare_period" in cond:
+                rng = _PERIOD_RANGES.get(cond.get("compare_indicator", ""))
+                if rng:
+                    add(f"{list_name}.{i}.compare_period", rng[0], rng[1], "int")
             # value 阈值
             if "value" in cond:
                 rng = _VALUE_RANGES.get(ind)
@@ -497,6 +501,9 @@ def run_hyperopt(
             "test_range": (test[0]["date"], test[-1]["date"]),
             "search_space_size": len(space),
             "n_trials": study.trials.__len__(),
+            # 早停是设计行为：实际轮次可能少于请求值，前端需要能说明原因。
+            "requested_epochs": epochs,
+            "early_stopped": study.trials.__len__() < epochs,
         }
 
 
@@ -505,7 +512,8 @@ def list_runs(user_id: Optional[str] = None, strategy_id: Optional[int] = None, 
         cur = conn.cursor()
         sql = "SELECT * FROM hyperopt_run WHERE 1=1"
         params: list = []
-        if user_id:
+        # ★ Round 18：同 audit —— "" 是 '' 桶不是"全表"。
+        if user_id is not None:
             sql += " AND user_id=?"
             params.append(user_id)
         if strategy_id:

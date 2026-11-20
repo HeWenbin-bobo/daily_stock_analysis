@@ -118,6 +118,13 @@ def normalize_dsl(dsl: Any) -> Dict[str, Any]:
                     f"（支持 {', '.join(_VALID_OPERATORS)}）"
                 )
             item["operator"] = operator
+            compare_indicator = item.get("compare_indicator")
+            if compare_indicator is not None:
+                if compare_indicator not in ("ma", "ema") or indicator not in ("close", "ma", "ema"):
+                    raise ValueError(f"DSL.{key} 的指标比较仅支持 close/ma/ema 与 ma/ema")
+                item["compare_period"] = _as_period(
+                    item.get("compare_period", 20 if compare_indicator == "ma" else 12), item
+                )
             if "value" in item:
                 item["value"] = _as_float(item["value"], "value", item)
             if "period" in item and indicator in ("ma", "ema", "rsi", "volume_ratio"):
@@ -172,8 +179,13 @@ DSL_EXAMPLES = """
 }
 
 示例自然语言 → DSL：
-- "MACD 金叉且量比大于 1.5 时买入，RSI 高于 70 卖出，止损 5%，持有 5 天"
-- "收盘价突破 20 日均线买入，跌破 10 日均线卖出"
+- "MACD 金叉且量比大于 1.5 时买入，RSI 高于 70 卖出，止损 5%，持有 5 天" → 上面的策略 JSON。
+- "收盘价突破 20 日均线买入，跌破 10 日均线卖出" →
+  {"entry": [{"indicator": "close", "operator": "cross_above", "compare_indicator": "ma", "compare_period": 20}],
+   "exit": [{"indicator": "close", "operator": "cross_below", "compare_indicator": "ma", "compare_period": 10}]}
+- "20 日均线上穿 60 日均线" →
+  {"entry": [{"indicator": "ma", "period": 20, "operator": "cross_above", "compare_indicator": "ma", "compare_period": 60}]}
+均线之间的比较不能用数值 value 代替；compare_indicator + compare_period 表示右侧指标。
 """
 
 
@@ -476,8 +488,12 @@ def _execute_backtest(
     for cond in (dsl.get("entry") or []) + (dsl.get("exit") or []):
         ind = (cond or {}).get("indicator", "")
         period = int((cond or {}).get("period", 0) or 0)
+        if (cond or {}).get("compare_indicator") in ("ma", "ema"):
+            period = int((cond or {}).get("compare_period", 0) or 0)
         if not ind or period <= 0:
             continue
+        if ind not in ("ma", "ema", "rsi", "volume_ratio"):
+            ind = (cond or {}).get("compare_indicator", "")
         # ★ 探索期修复(策略静默不交易)：上面预计算的 MA 只覆盖固定 8 个周期
         #   （[5,10,12,14,20,26,30,60]），而 DSL 的 period 允许 1..250。
         #   按需补算分支此前只写了 ema/rsi/volume_ratio，**唯独漏了 ma** ——
@@ -651,23 +667,35 @@ def _execute_backtest(
 
 
 def _eval_condition(cond: Dict[str, Any], idx: int, closes: List[float], indicators: Dict[str, Any]) -> bool:
-    """评估单条条件"""
+    """评估单条条件；compare_indicator 表示与另一条均线比较，而非固定阈值。"""
     indicator_name = cond.get("indicator", "")
     operator = cond.get("operator", ">")
     threshold = cond.get("value", 0)
-
-    # 取得指标当前值
+    period = cond.get("period", 12 if indicator_name == "ema" else 20)
     if indicator_name == "close":
         val = closes[idx]
-    elif indicator_name == "ma":
-        period = cond.get("period", 20)
-        ma = indicators.get(f"ma_{period}", [])
-        val = ma[idx] if idx < len(ma) else None
-    elif indicator_name == "ema":
-        # ★ Round 19 修复(H3)：补上 ema 分支（DSL 文档里明确支持 ema(period=12)）
-        period = cond.get("period", 12)
-        ema = indicators.get(f"ema_{period}", [])
-        val = ema[idx] if idx < len(ema) else None
+    else:
+        series = indicators.get(f"{indicator_name}_{period}", [])
+        val = series[idx] if idx < len(series) else None
+
+    compare_indicator = cond.get("compare_indicator")
+    if compare_indicator:
+        period = cond.get("compare_period", 20 if compare_indicator == "ma" else 12)
+        target_series = indicators.get(f"{compare_indicator}_{period}", [])
+        target = target_series[idx] if idx < len(target_series) else None
+        if val is None or target is None:
+            return False
+        if operator in ("cross_above", "cross_below"):
+            if idx < 1 or target_series[idx - 1] is None:
+                return False
+            previous = closes[idx - 1] if indicator_name == "close" else indicators.get(f"{indicator_name}_{cond.get('period', 20)}", [None] * (idx + 1))[idx - 1]
+            if previous is None:
+                return False
+            return (previous <= target_series[idx - 1] and val > target) if operator == "cross_above" else (previous >= target_series[idx - 1] and val < target)
+        return _compare(val, operator, target)
+
+    if indicator_name in ("close", "ma", "ema"):
+        pass
     elif indicator_name == "macd":
         line = indicators.get("macd_line", [])
         signal = indicators.get("macd_signal", [])

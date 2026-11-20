@@ -141,7 +141,11 @@ def test_run_hyperopt_persists_run_and_epochs(hyperopt_run) -> None:
     assert isinstance(run.get("best_params"), dict)
 
     assert any(r["id"] == res["run_id"] for r in he.list_runs(user_id="test_user"))
-    assert len(he.list_epochs(res["run_id"])) == 30
+    # 早停（BestValueStagnationEvaluator，连续 EARLY_STOP_EPOCHS 未改善）是设计行为，
+    # 因此 epoch 数必须与实际完成的 trial 数一致、且不超过请求值。
+    epochs = he.list_epochs(res["run_id"])
+    assert 1 <= len(epochs) <= 30
+    assert len(epochs) == res["n_trials"]
 
 
 # ---------------------------------------------------------------------------

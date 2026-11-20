@@ -7,6 +7,7 @@
 import { ref, onMounted } from 'vue'
 import { NCard, NButton, NAlert, NSpin, NTable, NTag, NList, NListItem } from 'naive-ui'
 import axios from 'axios'
+import { extractErrorMessage } from '../utils/formatters'
 
 const http = axios.create({ baseURL: '/api/v2', timeout: 600_000 })
 
@@ -22,6 +23,7 @@ const result = ref<{
 } | null>(null)
 
 interface HistoryItem { date: string; file: string; size: number }
+const historyError = ref<string | null>(null)
 const history = ref<HistoryItem[]>([])
 const historyDetail = ref<{ date: string; markdown: string } | null>(null)
 const loadingDetail = ref(false)
@@ -45,8 +47,11 @@ async function loadHistory() {
   try {
     const r = await http.get('/etf-rotation/history')
     history.value = r.data.reports || []
-  } catch {
+  } catch (e: unknown) {
+    // 静默置空会让用户以为「从来没跑过」，而实际是请求失败。
+    // 用独立的历史错误提示，不覆盖主操作的 error（两者来源不同）。
     history.value = []
+    historyError.value = extractErrorMessage(e, '加载历史报告失败')
   }
 }
 
@@ -139,6 +144,7 @@ onMounted(loadHistory)
           </n-space>
         </n-list-item>
       </n-list>
+      <n-alert v-else-if="historyError" type="error" :show-icon="true">{{ historyError }}</n-alert>
       <n-alert v-else type="default">暂无历史报告（运行一次后会落盘到主项目 reports/etf_rotation_*.md）</n-alert>
     </n-card>
 

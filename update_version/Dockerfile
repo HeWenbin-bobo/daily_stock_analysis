@@ -90,11 +90,11 @@ RUN EF_DATA_DIR="$(python -c 'import efinance, pathlib; print(pathlib.Path(efina
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY docker/healthcheck.py /usr/local/bin/docker-healthcheck.py
 
-# 运行期可写目录：SQLite 库、加密密钥、LLM 设置、history.db 都在 data/ 下。
+# 运行期可写目录：SQLite 库、加密密钥、LLM 设置、history.db 都在扩展数据卷下。
+# 共享 /app/data 仅用于只读认证，不应对它执行 chown。
 # DSA_WRITABLE_DIRS 让共享 entrypoint 知道本镜像要修哪些路径。
-# /app/{data,logs,reports} 是主项目模块（DatabaseManager / PortfolioService /
-# llm usage / NotificationService）按仓库根写的路径——它们不看 update_version
-# 的目录约定，必须在镜像里预建并授权，否则非 root 用户运行时报只写失败。
+# /app/data 仅用于共享认证；主项目业务模块由 DATABASE_PATH 指到扩展可写卷。
+# /app/{logs,reports} 供通知与报告输出，DSA_WRITABLE_DIRS 显式列出需要修复权限的路径。
 RUN mkdir -p /app/update_version/backend/data /app/update_version/data \
              /app/data /app/logs /app/reports && \
     chown -R dsa:dsa /app && \
@@ -142,15 +142,16 @@ RUN printf '%s\n' \
     rm -rf /app/update_version/data/*.db /app/update_version/backend/data/*.db
 
 ENV PYTHONUNBUFFERED=1
-# 共享认证与主项目模块使用同一主应用数据目录；扩展自己的 V4_DB_PATH/V4_HISTORY_PATH
-# 仍是独立卷。该默认值同时适用于 docker run 与未设置 DATABASE_PATH 的裸进程。
-ENV DATABASE_PATH=/app/data/stock_analysis.db
+# 共享认证目录与扩展业务库分开；前者只读复用主应用账户，后者独立持久化。
+ENV DATABASE_PATH=/app/update_version/backend/data/stock_analysis.db
+ENV V4_MAIN_DATABASE_PATH=/app/update_version/backend/data/stock_analysis.db
+ENV DSA_AUTH_DATA_DIR=/app/data
 # 主项目模块的 DATABASE_PATH 由 compose 指到持久卷（见 docker-compose.yml）；
 # 这里列出的可写目录用于 bind mount 权限修复。
 # /home/dsa/.longbridge 必须列出来：设置 DSA_WRITABLE_DIRS 会**覆盖** entrypoint
 # 的内置默认值（默认值里含该路径），漏掉时宿主挂进来的 token 缓存属主仍是
 # Windows/root，dsa 用户读不了 → Longbridge OAuth 静默失效。
-ENV DSA_WRITABLE_DIRS="/app/update_version/backend/data /app/update_version/data /app/data /app/logs /app/reports /home/dsa/.longbridge"
+ENV DSA_WRITABLE_DIRS="/app/update_version/backend/data /app/update_version/data /app/logs /app/reports /home/dsa/.longbridge"
 # 健康检查走 /health（本应用没有 /api/health）
 ENV DSA_HEALTH_PATH=/health
 ENV V4_HOST=0.0.0.0

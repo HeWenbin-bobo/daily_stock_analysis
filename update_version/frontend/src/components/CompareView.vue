@@ -157,6 +157,9 @@ loadHistory()
     </div>
 
     <!-- 选择两次分析 -->
+    <n-alert v-if="!loading && historyItems.length === 0" type="info" style="margin-bottom: 16px">
+      还没有可对比的分析记录。请先在「📊 分析」或「🔍 单股」跑一次分析，完成后回到这里选择两条记录。
+    </n-alert>
     <n-space vertical style="margin-bottom: 20px">
       <n-space align="center" wrap>
         <n-text>第一次分析：</n-text>

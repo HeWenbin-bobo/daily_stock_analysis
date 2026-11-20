@@ -368,7 +368,9 @@ def _load_scheduled_tasks_db() -> List[Dict[str, Any]]:
     mod = importlib.util.module_from_spec(spec)
     sys.modules["v2_root_db_history_sched"] = mod
     spec.loader.exec_module(mod)
-    return mod.get_scheduled_tasks()
+    # ★ 修复(隔离改造引入的回归)：`get_scheduled_tasks(user_id='')` 现在只返回
+    #   该用户的任务，而调度器注册需要**所有用户**的任务。传 None 表示不按用户过滤。
+    return mod.get_scheduled_tasks(None)
 
 
 def _load_scheduled_tasks_db_reset_stuck() -> int:
@@ -1173,7 +1175,8 @@ def list_user_jobs(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     conn = get_conn()
     try:
         cur = conn.cursor()
-        if user_id:
+        # ★ Round 18：同 audit —— "" 是 '' 桶不是"全表"。
+        if user_id is not None:
             cur.execute(
                 "SELECT * FROM cron_user_jobs WHERE user_id=? ORDER BY created_at DESC",
                 (user_id,),

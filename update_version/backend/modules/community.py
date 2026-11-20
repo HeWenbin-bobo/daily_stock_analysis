@@ -245,9 +245,16 @@ def get_daily_hot_list(
     quotes_map = fetch_quotes_bulk(symbols, parallel=True, budget_seconds=quote_budget_seconds)
     for d in raw_rows:
         q = quotes_map.get(d["symbol"])
-        if q:
+        if not q:
+            continue
+        # 行情降级成 mock 时 name 是 "模拟{code}" 这样的占位符。直接用它会把
+        # 合成名称当成真名展示（实测热榜出现「模拟300530」），用户无从分辨。
+        # 只认非 mock 的名称，同时把这一行的数据质量标出来。
+        if q.get("source") == "mock" or str(q.get("name", "")).startswith("模拟"):
+            d["is_mock"] = True
+        else:
             d["name"] = q.get("name")
-            d["current_price"] = q.get("price")
+        d["current_price"] = q.get("price")
     return raw_rows
 
 

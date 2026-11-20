@@ -32,6 +32,8 @@ _IGNORE_EXACT = {
     "/api/v1",
     "/api/v2",
     "/api/v1/api/v2/",  # 拼接产物，不是真实路径
+    "/login",  # 浏览器登录页，不是 API；由独立路由测试守住
+    "/api/v1/auth/",  # 认证前缀守卫，不是实际请求端点
 }
 
 
@@ -103,6 +105,32 @@ def test_backend_still_serves_the_core_endpoints():
     ]
     missing = [p for p in required if _norm(p) not in backend]
     assert not missing, f"核心端点缺失: {missing}"
+
+
+def test_expired_business_session_redirects_to_login():
+    """已登录工作台在会话被删除/禁用后收到 401，应回到登录页。"""
+    source = os.path.join(FRONTEND_SRC, "api", "hotAnalysis.ts")
+    text = open(source, encoding="utf-8").read()
+    assert "redirectToLogin" in text
+    assert "isBusinessUnauthorized" in text
+    assert "e.request?.responseURL || e.config?.url" in text
+    assert "e.config?.baseURL" in text
+    guard = os.path.join(FRONTEND_SRC, "utils", "authExpiryGuard.ts")
+    assert os.path.isfile(guard)
+    assert "installAuthExpiryGuard" in open(os.path.join(FRONTEND_SRC, "main.ts"), encoding="utf-8").read()
+
+
+def test_login_redirect_helper_preserves_local_path():
+    source = os.path.join(FRONTEND_SRC, "utils", "sessionExpiry.ts")
+    text = open(source, encoding="utf-8").read()
+    assert "window.location.href" in text
+    assert "pathname === '/login'" in text
+    assert "!path?.startsWith('/api/v1/auth/')" in text
+
+
+    assert "currentUser.value = data.loggedIn ? data.currentUser : null" in open(
+        os.path.join(FRONTEND_SRC, "composables", "useAccount.ts"), encoding="utf-8"
+    ).read()
 
 
 def test_v1_alias_still_mounted():

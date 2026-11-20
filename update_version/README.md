@@ -15,7 +15,7 @@
 | **模拟盘** | 无 | **虚拟账户 + T+1 结算 + 排行榜 + 账户间转账** |
 | **社区** | 无 | **公开榜单 + 短链分享 + 关注 + profile** |
 | **数据可视化** | 表格 | **K 线 / 热力图 / 资金流向**（ECharts 按需懒加载） |
-| **数据源** | akshare | **akshare 主 + baostock fallback + 健康度 + 60s 缓存** |
+| **数据源** | akshare | **akshare 主 + baostock fallback + Finnhub（美股日 K，可选）+ 健康度 + 60s 缓存** |
 | **LLM** | 单源直调 | **多模型路由**（DeepSeek/Qwen/OpenAI）+ mock fallback + 用量统计 |
 | **组合管理** | 无 | **持仓 + 盈亏 + 行业饼图 + 3 重风险预警** |
 | **合规安全** | 无 | **Fernet 加密 + 审计日志 + 限流 + 安全头 + 强制风险提示** |
@@ -98,13 +98,13 @@ docker compose -f ./update_version/docker-compose.yml up -d --build
   `update_version/`。其中 `bot/` 是硬依赖（`src/notification.py` 顶层 import
   `bot.models`），`strategies/` 是 agent 技能目录。
 - 需要持久化的是三个部分：
-  - `backend/data/`（`v2_dev.db`、`.encryption_key`、`.llm_usage_hmac_secret`、
-    `llm_settings.json`）
+  - `backend/data/`（`v2_dev.db`、`stock_analysis.db`、`.encryption_key`、
+    `.llm_usage_hmac_secret`、`llm_settings.json`）
   - `data/`（`history.db`）
-  - `data/main/`、`reports/`、`logs/`：主项目模块按**仓库根**写路径，不看
-    update_version 的目录约定（`DATABASE_PATH` → `/app/data`，
-    `NotificationService.save_report_to_file` → `/app/reports`）。不挂载时
-    组合账户/交易/用量统计/ETF 报告在容器重建后全部丢失。
+  - `reports/`、`logs/`：主项目模块按**仓库根**写路径，不看
+    update_version 的目录约定（`NotificationService.save_report_to_file` → `/app/reports`）。
+    主项目业务数据库通过 `V4_MAIN_DATABASE_PATH=/app/update_version/backend/data/stock_analysis.db`
+    与只读的 `/app/data` 认证目录分离；不挂载时组合账户/交易/用量统计/ETF 报告在容器重建后全部丢失。
   全部已挂载并被 `.dockerignore` 排除，不会进镜像层。
 - 镜像额外装了 `optuna`（`endpoints_v2` 模块级 import `hyperopt_engine`）与
   `reportlab` + `fonts-wqy-zenhei`（主项目 PDF 导出的硬编码字体路径），
@@ -192,6 +192,11 @@ npm run dev                      # 端口 5174（被占用时自动 +1）
 
 - `/api/v1/hot-analysis/*`（单股/四榜/历史/自选/模板/定时）
 - `/api/v1/market-review/*`（生成/取/列表/导出/对比/批量/latest）
+
+### 美股与股票搜索（从 `stock_analysis/v1` 并入）
+
+- `GET /api/v2/technical/search?q=`：代码前缀 / 中文名 / 拼音搜索，返回 `{items:[{code,name,market}]}`，上限 20 条。
+- 美股日 K 走 Finnhub：设置 `FINNHUB_API_KEY` 后生效（免费档 60 calls/min），未配置时自动跳过。美股非日线周期与取数失败返回空，不会返回 A 股形态的合成数据。
 
 ## 测试
 
@@ -294,12 +299,17 @@ docker exec dsa-v2 sh -c 'ls /proc/1/fd | wc -l'
 > 且确实需要的，都已在镜像/compose 里落实（见上一节），这里只留真正的边界。
 
 - **多用户账号体系**：默认开启管理员登录；唯一超级管理员 `admin` 在系统设置的用户管理中创建普通账号，系统不开放公开注册。登录和管理员创建用户都需要一次性图片验证码。
+  - 扩展端策略创建、回测和 Hyperopt 写操作绑定当前会话；旧版无 UI 身份字段的兼容调用只在显式关闭认证时保留。
+  - 读接口按会话限定范围：策略、回测结果、参数优化、模拟盘账户、组合持仓与快照、异动规则与触发、通知渠道与日志只返回当前用户数据；索取他人 `user_id` 返回 403，超级管理员可跨用户查看。升级前 `owner_id` 为空的旧组合账户只对超管可见。
+  - 写接口同样以会话为准：通知渠道、异动规则、模拟盘账户与下单、组合持仓与交易、资金流水、社区分享不能写入他人空间（超管除外）。
+  - 组合页提供「入金/出金」（`POST /api/v2/portfolio-p0/cash-ledger`）。买入只扣现金，因此不先入金时现金会为负，页面会给出提示而不是当作数据异常。
+  - 资金流水与交易沿用主项目上限：金额/数量 ≤1e12、价格与费用 ≤1e9；参数优化返回 `n_trials` / `early_stopped`，实际轮次可少于请求值。
   - 用户密码以 PBKDF2 哈希存储，Cookie 只包含不透明随机会话令牌；服务端保存令牌哈希并支持独立注销。
   - 禁用、重置密码或删除普通用户后，其旧会话立即失效；超管不能删除、禁用或降级。
   - 普通用户可登录使用业务页面，用户管理与全局系统设置仅超管可访问。
   - 扩展端通过 `/api/v1/auth/*` 复用主应用登录与用户管理接口，Cookie 在 8002 同源签发。
   - 身份来自可撤销会话，不能通过自填 `X-User-Id` 冒充其他账号。
-  - 本功能不自动重写历史业务数据归属；完整逐业务表的数据隔离仍需按资源补齐，不宣称已完成多租户隔离。
+  - 本功能不自动重写历史业务数据归属；策略、回测、模拟盘、组合、异动与通知的读接口已按会话配对数据，其余业务表（历史报告、自选、模板、定时任务等）仍按原有 user_id 语义处理，不宣称已完成全表多租户隔离。
 - **Playwright / Chromium**：**已不再需要**。同花顺热度榜改为直接解析服务端
   渲染的静态 HTML（三个 rank 页实测每页 50 行、GBK），`parse_ths_rank_html`
   覆盖解析，容器内实测抓到 131 只。镜像因此不需要 Chromium（省 ~400MB）。

@@ -141,7 +141,9 @@ def list_recent(
         cur = conn.cursor()
         sql = "SELECT * FROM audit_log WHERE 1=1"
         params: list = []
-        if user_id:
+        # ★ Round 18：`if user_id:` 对 "" 是 falsy 会跳过收窄（'' 桶语义）；
+        #   None=全表（内部/超管），""='' 桶，其余=该用户。
+        if user_id is not None:
             sql += " AND user_id = ?"
             params.append(user_id)
         if action:

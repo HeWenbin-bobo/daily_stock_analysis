@@ -6,6 +6,7 @@
  * Phase 3: 新增对比分析、Webhook 通知
  */
 import axios, { type AxiosInstance } from 'axios'
+import { isBusinessUnauthorized, redirectToLogin } from '../utils/sessionExpiry'
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string) || '/api/v1'
 
@@ -18,9 +19,18 @@ const http: AxiosInstance = axios.create({
 // ★ 本轮修复：抽成具名函数，http 与 httpLong 各自 use()，避免复制
 //   `http.interceptors.response.handlers[0]`（axios 类型上 handlers 可能 undefined）
 function handleResponseError(err: unknown): Promise<never> {
-  const e = err as { response?: { status?: number; data?: { detail?: string } }; message?: string }
+  const e = err as { response?: { status?: number; data?: { detail?: string } }; message?: string; config?: { url?: string; baseURL?: string }; request?: { responseURL?: string } }
   const status = e?.response?.status
-  if (status === 401) {
+  const requestUrl = new URL(e.request?.responseURL || e.config?.url || '', e.config?.baseURL || window.location.origin)
+  if (status === 401 && requestUrl.pathname !== '/login' && !requestUrl.pathname.startsWith('/api/v1/auth/')) {
+    window.location.href = `/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`
+    return new Promise<never>(() => undefined)
+  }
+  if (isBusinessUnauthorized(status, requestUrl.pathname)) {
+    e.message = '登录状态已失效，请重新登录'
+    window.dispatchEvent(new Event('dsa-session-expired'))
+    redirectToLogin()
+  } else if (status === 401) {
     e.message = `未授权: ${e?.response?.data?.detail || '需要登录'}`
   } else if (status === 429) {
     e.message = '请求过于频繁，请稍后再试'
@@ -943,6 +953,20 @@ export async function analyzePeakTrough(req: {
     window: req.window ?? 3,
   })
   return data
+}
+
+export interface StockSearchItem {
+  code: string
+  name: string
+  market: string
+}
+
+/** 股票搜索（代码前缀 / 中文名 / 拼音），移植自 stock_analysis/v1 */
+export async function searchStocks(q: string): Promise<StockSearchItem[]> {
+  const { data } = await v2Http.get<{ items: StockSearchItem[] }>('/technical/search', {
+    params: { q },
+  })
+  return data.items ?? []
 }
 
 /** 技术指标计算 */

@@ -73,7 +73,19 @@ def test_pytest_process_still_uses_conftest_override() -> None:
     assert Path(DB_PATH) != live, f"pytest is pointing at the live database {live}"
 
 
-def test_application_process_still_uses_live_db() -> None:
+def test_extended_business_database_can_be_independent_of_shared_auth(tmp_path, monkeypatch):
+    from core import storage_paths
+
+    business = tmp_path / "business.db"
+    auth = tmp_path / "auth"
+    monkeypatch.setenv("V4_MAIN_DATABASE_PATH", str(business))
+    monkeypatch.setenv("DATABASE_PATH", "./data/stock_analysis.db")
+    monkeypatch.setenv("DSA_AUTH_DATA_DIR", str(auth))
+    storage_paths.configure_extended_storage()
+    import os
+    assert os.environ["DATABASE_PATH"] == str(business)
+    assert os.environ["DSA_AUTH_DATA_DIR"] == str(auth)
+
     """A non-test entrypoint must keep resolving to the live database."""
     resolved = _run(GUARD_PROBE, script_name="app_like_entry.py")
     assert Path(resolved) == BACKEND / "data" / "v2_dev.db", (

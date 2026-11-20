@@ -10,7 +10,9 @@ import time
 import json
 import logging
 import smtplib
+import socket
 import ssl
+import http.client
 import asyncio
 from contextlib import contextmanager
 from email.mime.text import MIMEText
@@ -198,7 +200,7 @@ def render_template(template_name: str, context: Dict[str, Any]) -> Dict[str, st
 # ============================================================================
 # 各通道实现
 # ============================================================================
-def _urlopen_no_redirect(request, *, timeout: int = 15):
+def _urlopen_no_redirect(request, *, timeout: int = 15, pinned_ip: Optional[str] = None):
     """打开 URL 但**不跟随重定向**。
 
     ★ 探索期修复(SSRF 绕过)：`_validate_webhook_url` 只在注册通道时校验一次
@@ -218,7 +220,12 @@ def _urlopen_no_redirect(request, *, timeout: int = 15):
                 f"redirect to {newurl} refused (SSRF guard)", headers, fp,
             )
 
-    opener = urllib.request.build_opener(_NoRedirect)
+    handlers = [_NoRedirect]
+    if pinned_ip:
+        # DNS rebinding 防护：连接固定到校验阶段解析出的 IP，
+        # Host 头与 SNI 仍用原域名（证书校验因此仍然有效）。
+        handlers.append(_PinnedHTTPSHandler(pinned_ip))
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(request, timeout=timeout)
 
 
@@ -237,7 +244,9 @@ def _send_wechat_work(webhook_url: str, title: str, content: str) -> NotifyResul
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        with _urlopen_no_redirect(req, timeout=15) as resp:
+        # 固定到校验阶段解析出的 IP，避免请求时二次解析被 DNS rebinding 换到内网
+        pinned = _validate_webhook_url(webhook_url)
+        with _urlopen_no_redirect(req, timeout=15, pinned_ip=pinned) as resp:
             body = resp.read().decode("utf-8")
             status = resp.status
             try:
@@ -269,7 +278,9 @@ def _send_dingtalk(webhook_url: str, title: str, content: str) -> NotifyResult:
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        with _urlopen_no_redirect(req, timeout=15) as resp:
+        # 固定到校验阶段解析出的 IP，避免请求时二次解析被 DNS rebinding 换到内网
+        pinned = _validate_webhook_url(webhook_url)
+        with _urlopen_no_redirect(req, timeout=15, pinned_ip=pinned) as resp:
             body = resp.read().decode("utf-8")
             status = resp.status
             try:
@@ -288,14 +299,30 @@ def _send_dingtalk(webhook_url: str, title: str, content: str) -> NotifyResult:
 def _send_email(smtp_target: str, title: str, content: str) -> NotifyResult:
     """邮件: smtp_target = 'smtp.gmail.com:587:user:password:to@example.com'"""
     try:
-        parts = smtp_target.split(":")
-        if len(parts) != 5:
-            return NotifyResult(False, "email", error_message="smtp_target 格式错误（需要 host:port:user:pass:to）")
-        host, port, user, password, to_addr = parts
+        # 先剥离 IPv6 字面量的方括号再切分：`[fd00::1]:25:u:p:to` 里的
+        # 冒号属于主机，直接 split(":") 会把地址切碎（旧实现因此根本不支持 IPv6 SMTP）。
+        host, sep, rest = smtp_target.partition("]")
+        if sep:
+            host = host.lstrip("[")
+            rest = rest.lstrip(":")
+            parts = rest.split(":", 3)
+            if len(parts) != 4:
+                return NotifyResult(False, "email", error_message="smtp_target 格式错误（需要 host:port:user:pass:to）")
+            port_s, user, password, to_addr = parts
+        else:
+            parts = smtp_target.split(":", 4)
+            if len(parts) != 5:
+                return NotifyResult(False, "email", error_message="smtp_target 格式错误（需要 host:port:user:pass:to）")
+            host, port_s, user, password, to_addr = parts
+        port = port_s
         port = int(port)
-        # ★ Round 4 安全加固：拒绝指向内网/loopback 的 SMTP host，避免 SSRF
-        if host.lower() in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith(("10.", "192.168.", "169.254.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.")):
-            return NotifyResult(False, "email", error_message=f"smtp host {host} 不允许（内网地址）")
+        # ★ 安全加固：拒绝指向内网/loopback 的 SMTP host，避免 SSRF。
+        #   原实现是硬编码前缀表，漏掉 127.0.0.2 / 127.1 / fd00::1 / fe80::1 等写法；
+        #   这里改用统一的地址判定（含域名解析）。
+        try:
+            _reject_internal_host(host, "smtp host")
+        except ValueError as e:
+            return NotifyResult(False, "email", error_message=str(e))
         msg = MIMEMultipart("alternative")
         msg["Subject"] = title
         msg["From"] = user
@@ -517,11 +544,53 @@ def _is_private_ip(ip: str) -> bool:
     return (
         addr.is_private or addr.is_loopback or addr.is_link_local
         or addr.is_reserved or addr.is_multicast or addr.is_unspecified
+        # ★ Round 17：CGNAT 100.64.0.0/10 等非全局路由段，is_private 不含（Python 设计），
+        #   但云内网/运营商内网服务常落在此段，webhook 不该打到那里。
+        #   is_global=False 精确捕获（公网 8.8.8.8 is_global=True 不受影响）。
+        or not addr.is_global
     )
 
 
-def _validate_webhook_url(target: str) -> None:
-    """★ Round 20 安全修复(C3)：webhook target 的 SSRF 校验
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """连接到固定 IP，但用原域名做 SNI 与证书校验。
+
+    DNS rebinding 的本质是「校验时解析一次、请求时再解析一次」，两次结果可以不同。
+    这里把校验阶段确定的 IP 传进来直接连，SNI/Host 仍用原域名（否则证书不匹配），
+    解析只发生一次。
+    """
+
+    def __init__(self, host, port=None, *, pinned_ip, **kwargs):
+        super().__init__(host, port, **kwargs)
+        self._pinned_ip = pinned_ip
+        self._sni_host = host
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            sock = self.sock
+        ctx = self._context or ssl.create_default_context()
+        self.sock = ctx.wrap_socket(sock, server_hostname=self._sni_host)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip: str):
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(host, pinned_ip=self._pinned_ip, **kw),
+            req,
+            context=self._context,
+        )
+
+
+def _validate_webhook_url(target: str) -> Optional[str]:
+    """校验并返回可用于固定连接的 IP（SSRF + DNS rebinding 防护）。
+
+    ★ Round 20 安全修复(C3)：webhook target 的 SSRF 校验
 
     wechat_work / dingtalk 的 target 是会被服务端 POST 的 URL，若不加校验，
     攻击者可注册指向内网 / 云元数据（169.254.169.254）等地址的通道再触发 test/send。
@@ -550,15 +619,65 @@ def _validate_webhook_url(target: str) -> None:
     else:
         if _is_private_ip(host):
             raise ValueError("webhook target 指向内网/回环地址，已拒绝（SSRF 防护）")
-        return  # 非私网 IP 字面量 → 允许
-    # 2) 主机名：解析 DNS，仅当所有结果都私网才拒绝
+        return host  # 非私网 IP 字面量 → 允许，且就是最终连接地址
+    # 2) 主机名：解析 DNS（IPv4 + IPv6），**任一**结果为私网即拒
+    #
+    # ★ 两处加固：
+    #   a) 原实现传 AF_INET，只查 IPv4。一个只解析到 IPv6 内网地址
+    #      （fd00::/::1）的域名会被当成「无法解析 → 拒绝」，看似安全但
+    #      理由不对；而同时有公网 A 记录 + 内网 AAAA 记录时就能通过。
+    #   b) 原实现要求「所有结果都是私网」才拒，于是
+    #      [93.184.216.34, 127.0.0.1] 这种混合记录能过校验，而客户端
+    #      实际选中哪一条不可控（RFC 6724 通常优先 IPv6，也可能是重试切换到
+    #      第二条）—— 只要有一条能落到内网，这个洞就是实的。
     try:
         import socket
-        infos = socket.getaddrinfo(host, None, socket.AF_INET)
+        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
     except Exception:
         raise ValueError("webhook 域名无法解析")
-    if infos and all(_is_private_ip(info[4][0]) for info in infos):
-        raise ValueError("webhook target 指向内网/回环地址，已拒绝（SSRF 防护）")
+    if not infos:
+        raise ValueError("webhook 域名无法解析")
+    private_hits = [info[4][0] for info in infos if _is_private_ip(info[4][0])]
+    if private_hits:
+        raise ValueError(
+            f"webhook target 的解析结果包含内网/回环地址（{private_hits[0]}），已拒绝（SSRF 防护）"
+        )
+    # 返回第一个非私网地址：调用方据此固定连接目标，避免请求时二次解析被换掉
+    return infos[0][4][0]
+
+
+def _reject_internal_host(host: str, context: str) -> None:
+    """拒绝指向内网/回环的 host（SMTP 等由用户配置的目标）。
+
+    原实现是硬编码前缀表（"10.", "192.168.", "127.0.0.1", "::1" …），
+    实测漏掉 ``127.0.0.2``、``127.1``、``fd00::1``、``fe80::1`` 等写法 ——
+    它们通过了格式校验，真正连接时才打到内网。这里复用 ``_is_private_ip``
+    做统一的地址判定，并对域名做一次解析校验。
+    """
+    raw = (host or "").strip().strip("[]")   # [fd00::1] 形式
+    if not raw:
+        raise ValueError(f"{context} 缺少主机名")
+    # 1) IP 字面量：交给 _is_private_ip 统一判定（覆盖 IPv4/IPv6/变形写法）
+    try:
+        import ipaddress
+        ipaddress.ip_address(raw)
+    except ValueError:
+        pass
+    else:
+        if _is_private_ip(raw):
+            raise ValueError(f"{context} {host} 不允许（内网地址）")
+        return
+    # 2) 主机名：解析一次，任一结果私网即拒
+    if raw.lower() in ("localhost", "localhost.localdomain"):
+        raise ValueError(f"{context} {host} 不允许（内网地址）")
+    try:
+        import socket
+        infos = socket.getaddrinfo(raw, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except Exception:
+        raise ValueError(f"{context} {host} 无法解析")
+    for info in infos:
+        if _is_private_ip(info[4][0]):
+            raise ValueError(f"{context} {host} 解析到内网地址 {info[4][0]}，不允许")
 
 
 def _validate_email_target(target: str) -> None:
@@ -580,6 +699,8 @@ def _validate_email_target(target: str) -> None:
     host, port, user, password, to_addr = parts
     if not host.strip():
         raise ValueError("email target 缺少 SMTP host")
+    # 注册即拒内网 SMTP，而不是等到发送时才失败（原实现只有发送侧的前缀表检查）
+    _reject_internal_host(host, "smtp host")
     if not port.isdigit() or not (0 < int(port) < 65536):
         raise ValueError("email target 的 port 必须是 1~65535 的整数")
     if not user.strip():
@@ -691,7 +812,8 @@ def list_channels(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     with _conn() as conn:
         cur = conn.cursor()
-        if user_id:
+        # ★ Round 18：同 audit —— "" 是 '' 桶不是"全表"。
+        if user_id is not None:
             cur.execute("SELECT * FROM notification_channel WHERE user_id=?", (user_id,))
         else:
             cur.execute("SELECT * FROM notification_channel")
@@ -732,7 +854,8 @@ def list_logs(
         cur = conn.cursor()
         sql = "SELECT * FROM notification_log WHERE 1=1"
         params: list = []
-        if user_id:
+        # ★ Round 17：同 alerts_engine —— "" 是 falsy 会跳过收窄读到全表。
+        if user_id is not None:
             sql += " AND user_id=?"
             params.append(user_id)
         if status:

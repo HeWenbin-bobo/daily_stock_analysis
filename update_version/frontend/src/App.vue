@@ -50,12 +50,29 @@ import HyperoptView from './components/HyperoptView.vue'
 import EtfRotationView from './components/EtfRotationView.vue'
 import PortfolioP0View from './components/PortfolioP0View.vue'
 import WebIntentView from './components/WebIntentView.vue'
+import MonitorCenterView from './components/MonitorCenterView.vue'
 import SettingsView from './components/SettingsView.vue'
+import AccountSettingsView from './components/AccountSettingsView.vue'
 import AccountMenu from './components/AccountMenu.vue'
-import { onMounted, onBeforeUnmount } from 'vue'
+import { useAccount } from './composables/useAccount'
+import { onMounted, onBeforeUnmount, watch } from 'vue'
+
+const { currentUser, refresh: refreshAccount } = useAccount()
+
+watch(currentUser, (user) => {
+  if (user === null && window.location.pathname !== '/login') {
+    window.location.assign(`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`)
+  }
+})
+
+window.addEventListener('dsa-session-expired', () => {
+  currentUser.value = null
+  window.location.assign(`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`)
+})
 
 onMounted(() => {
   window.addEventListener('dsa-open-account-settings', openAccountSettings)
+  void refreshAccount().catch(() => undefined)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('dsa-open-account-settings', openAccountSettings)
@@ -256,7 +273,8 @@ const textSecondary = 'var(--text-secondary)'
         <n-tab-pane name="etf" tab="🔄 ETF轮动" />
         <n-tab-pane name="portfolio" tab="💼 组合" />
         <n-tab-pane name="intent" tab="🧭 意图" />
-        <n-tab-pane name="settings" tab="⚙️ 设置" />
+        <n-tab-pane name="monitor" tab="🩺 监控" />
+        <n-tab-pane name="settings" :tab="currentUser?.role === 'superadmin' ? '⚙️ 设置' : '👤 账号'" />
       </n-tabs>
 
       <!-- ========== 分析视图 ========== -->
@@ -501,8 +519,12 @@ const textSecondary = 'var(--text-secondary)'
       <div v-if="viewMode === 'intent'">
         <WebIntentView />
       </div>
+      <div v-if="viewMode === 'monitor'">
+        <MonitorCenterView />
+      </div>
       <div v-if="viewMode === 'settings'">
-        <SettingsView />
+        <SettingsView v-if="currentUser?.role === 'superadmin'" />
+        <AccountSettingsView v-else />
       </div>
     </div>
     </div>

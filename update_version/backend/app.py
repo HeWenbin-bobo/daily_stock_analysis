@@ -18,6 +18,9 @@ from contextlib import asynccontextmanager
 # 让 backend/ 作为 Python root
 BACKEND_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BACKEND_DIR))
+from core.storage_paths import configure_extended_storage
+
+configure_extended_storage()
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -111,6 +114,14 @@ async def lifespan(app: FastAPI):
         logger.warning("catchup market review on startup failed: %s", e)
     logger.info("update_version started")
     yield
+    # ★ Round 20：关闭时取消还在跑的 asyncio 后台任务（run-async 落库 watcher）。
+    #   不取消的话进程退出时它们被静默丢弃，进行中的分析结果不落库。
+    try:
+        from api import endpoints_hot as _eh
+        for _t in list(getattr(_eh, "_BACKGROUND_TASKS", ())):
+            _t.cancel()
+    except Exception as e:
+        logger.debug("cancel background tasks on shutdown failed: %s", e)
     cron_mod.shutdown()
     logger.info("update_version stopped")
 

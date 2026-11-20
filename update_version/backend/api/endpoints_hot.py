@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -40,6 +41,8 @@ market_review_service = _import_from_path(
 
 from fastapi import APIRouter, HTTPException, Query, Request  # noqa: E402
 
+from core import data_source as _ds_errors
+
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
@@ -68,6 +71,37 @@ _MAIN_HOT_MOD_LOCK = threading.RLock()
 #   任务可能在跑完前被 GC 回收（"Task was destroyed but it is pending"），
 #   后台落库 watcher 就静默消失了。done callback 负责移除。
 _BACKGROUND_TASKS: set = set()
+
+# ★ Round 19：task_id → (owner_user_id, created_ts)。主项目任务注册表不记归属，
+#   v2 侧补一层，status/cancel/stream 按会话收窄。仅记录有会话的任务（本地模式
+#   _request_owner 返回 "" 不追踪，保持旧共享行为）。
+_TASK_OWNER: Dict[str, tuple] = {}
+_TASK_OWNER_MAX = int(os.environ.get("V4_TASK_OWNER_MAX", "10000"))
+# 映射条目比任务活得久一点即可（任务 24h 清理；映射 48h 兜底防只增不减）
+_TASK_OWNER_TTL = 48 * 3600
+
+
+def _sweep_task_owner() -> None:
+    """惰性清理过期/超量的归属映射，防内存只增不减。"""
+    now = time.time()
+    expired = [k for k, (_, ts) in _TASK_OWNER.items() if now - ts > _TASK_OWNER_TTL]
+    for k in expired:
+        _TASK_OWNER.pop(k, None)
+    if len(_TASK_OWNER) > _TASK_OWNER_MAX:
+        # 超量：按创建时间淘汰最旧的
+        for k, _ in sorted(_TASK_OWNER.items(), key=lambda kv: kv[1][1])[: len(_TASK_OWNER) - _TASK_OWNER_MAX]:
+            _TASK_OWNER.pop(k, None)
+
+
+def _check_task_owner(task_id: str, request: Optional[Request]) -> None:
+    """已追踪归属的任务，会话身份必须匹配；未追踪的（本地模式/老任务）放行。"""
+    entry = _TASK_OWNER.get(task_id)
+    if entry is None:
+        return  # 未追踪（本地模式或映射被清）→ 不改变旧行为
+    owner, _ = entry
+    caller = _request_owner(request)
+    if caller != owner:
+        raise HTTPException(404, f"task {task_id} 不存在")  # 404 不泄露存在性
 
 
 def _import_main_hot_analysis():
@@ -245,7 +279,7 @@ def analyze_single(payload: dict):
             result["avg_score"] = max(0, min(100, result["avg_score"]))
     except Exception as e:
         logger.exception("analyze-single failed: %s", e)
-        raise HTTPException(500, f"分析失败: {str(e)[:200]}")
+        raise HTTPException(500, f"分析失败: {_ds_errors.safe_error_text(e)}")
     return result
 
 
@@ -298,7 +332,7 @@ def hot_analysis_preview(payload: dict):
         #   而不是误以为"已预览"、显示 undefined 还可点"确认开始分析"
         return {
             "status": "failed",
-            "error": f"preview failed: {type(e).__name__}: {str(e)[:300]}",
+            "error": f"preview failed: {type(e).__name__}: {_ds_errors.safe_error_text(e)}",
             "intersection": [],
         }
 
@@ -322,6 +356,7 @@ def hot_analysis_run(payload: dict, request: Request = None):
         _hot_mod, _schemas_mod = _import_main_hot_analysis()
         # ★ 探索期修复(500→400)：同 run-async —— pydantic 校验失败是调用方
         #   传参错误（实测 `{"hot_list_n":[200]}` → 500），应回 400。
+        _require_run_intent(payload)
         req = _build_run_request(payload, schema=_schemas_mod.HotAnalysisRunRequest)
         try:
             loop = asyncio.new_event_loop()
@@ -363,6 +398,9 @@ def hot_analysis_run(payload: dict, request: Request = None):
                 filter_config=payload,
                 results=result.get("results", []),
                 filtered_stocks=result.get("filtered_stocks", []),
+                # ★ Round 17：同步路径此前丢归属 —— 历史读侧已按 user_id 收窄，
+                #   写入端不带身份会让记录永远落进 '' 桶（本人历史查不到）
+                user_id=_request_owner(request),
             )
         except Exception as e:
             logger.warning("save_analysis_run failed: %s", e)
@@ -376,7 +414,7 @@ def hot_analysis_run(payload: dict, request: Request = None):
         raise
     except Exception as e:
         logger.exception("hot-analysis run failed: %s", e)
-        raise HTTPException(500, f"运行失败: {str(e)[:200]}")
+        raise HTTPException(500, f"运行失败: {_ds_errors.safe_error_text(e)}")
 
 
 # ============================================================================
@@ -394,7 +432,7 @@ def hot_analysis_health():
 
 
 @router.post("/hot-analysis/compare")
-def hot_analysis_compare(payload: dict):
+def hot_analysis_compare(payload: dict, request: Request = None):
     """对比两次分析记录（run_id_1 / run_id_2），基于 v2 自己的历史库。"""
     run_id_1 = payload.get("run_id_1")
     run_id_2 = payload.get("run_id_2")
@@ -406,8 +444,11 @@ def hot_analysis_compare(payload: dict):
         id_2 = int(run_id_2)
     except (TypeError, ValueError):
         raise HTTPException(400, "run_id_1 / run_id_2 必须是整数")
-    run1 = db_history.get_analysis_run(id_1)
-    run2 = db_history.get_analysis_run(id_2)
+    # ★ Round 17：对比端点此前不按归属收窄 —— 已知他人 run_id 即可读其完整结果。
+    #   用 None（无会话 → 全部）保持本地模式行为；有会话时收窄到本人。
+    _uid = _owner_scope_or_none(request)
+    run1 = db_history.get_analysis_run(id_1, user_id=_uid)
+    run2 = db_history.get_analysis_run(id_2, user_id=_uid)
     if not run1:
         raise HTTPException(404, f"记录 {run_id_1} 不存在")
     if not run2:
@@ -478,20 +519,84 @@ async def hot_analysis_pdf_report(payload: dict = {}):
 
 
 @router.get("/hot-analysis/market-data")
-async def hot_analysis_market_data(codes: str = ""):
-    """获取个股实时行情（逗号分隔，最多 50 个；复用主项目 _fetch_market_data）"""
+async def hot_analysis_market_data(codes: str = Query("", max_length=600)):
+    """获取个股实时行情（逗号分隔，最多 50 个；走扩展的批量+缓存链路）
+
+    数量上限之外还要限总长度：50 个「代码」若每个都是几千字符，同样会把
+    巨量输入拼进上游 URL。正常 50 个 10 位代码约 550 字符，600 足够宽松。
+    """
     code_list = [c.strip() for c in codes.split(",") if c.strip()] if codes else []
     if not code_list:
         return {"items": [], "updated_at": datetime.now().isoformat()}
     if len(code_list) > 50:
         raise HTTPException(400, f"单次最多 50 个代码，实际 {len(code_list)} 个")
-    try:
-        _hot_mod = _load_main_hot_analysis()
-        items = await asyncio.to_thread(_hot_mod._fetch_market_data, code_list)
-        return {"items": items, "updated_at": datetime.now().isoformat()}
-    except Exception as e:
-        logger.exception("[market-data] 获取行情数据失败 codes=%s", code_list)
-        return {"items": [], "updated_at": datetime.now().isoformat()}
+    oversized = [c for c in code_list if len(c) > 32]
+    if oversized:
+        raise HTTPException(400, "代码过长（单个上限 32 字符）")
+    # ★ 本轮修复(18-22s 慢请求)：原来直接调主项目 `_fetch_market_data`，
+    #   它逐只串行拉行情且**无缓存** —— 实测单只票就要 18~22 秒（日志里
+    #   那 70 步 akshare 进度条就是它）。前端 30s 超时只剩 8s 余量，网络稍慢
+    #   就超时降级成 "-"，用户以为没数据。
+    #   改用扩展自己的 `fetch_quotes_bulk`：并发 + 60s 内存缓存 + 总预算。
+    from core import data_source as _ds
+
+    quotes = await asyncio.to_thread(
+        _ds.fetch_quotes_bulk, code_list, parallel=True, budget_seconds=20.0
+    )
+    # 返回的 code 必须带市场前缀（sh600519 / sz000001 / bj920000）——
+    # 这是 `/market-data` 的既有契约，前端 WatchlistView 依赖
+    # `code.replace(/^[a-zA-Z]+/, '')` 去匹配纯数字代码。
+    _PREFIX = {
+        "5": "sh", "6": "sh", "7": "sh",
+        "0": "sz", "3": "sz", "1": "sz", "2": "sz",
+        "4": "bj", "8": "bj", "9": "bj",
+    }
+
+    def _with_prefix(code: str) -> str:
+        c = (code or "").strip()
+        if c.lower().startswith(("sh", "sz", "bj")):
+            return c.lower()
+        if c.isdigit() and len(c) == 6 and c[0] in _PREFIX:
+            return f"{_PREFIX[c[0]]}{c}"
+        return c
+
+    items = []
+    any_mock = False
+    for code in code_list:
+        q = quotes.get(code)
+        if not isinstance(q, dict):
+            continue
+        # 合成行情必须让调用方看见：mock 的 name 是「模拟{code}」、price 是随机值，
+        # 若原样当真实价格返回，前端会显示一个根本不存在的报价（实测「茅台 22.47 元」）。
+        is_mock = bool(q.get("source") == "mock") or _ds.is_mock_payload(q)
+        if is_mock:
+            any_mock = True
+        items.append({
+            "code": _with_prefix(q.get("code") or code),
+            "name": q.get("name") or "",
+            "is_mock": is_mock,
+            "degrade_reason": (q.get("degrade_reason") or ""),
+            "price": q.get("price"),
+            "change_pct": q.get("change_pct"),
+            "volume": q.get("volume"),
+            "turnover": q.get("amount"),
+            "high": q.get("high"),
+            "low": q.get("low"),
+            "open": q.get("open"),
+            "market_cap": 0,
+        })
+    resp: Dict[str, Any] = {"items": items, "updated_at": datetime.now().isoformat()}
+    if any_mock:
+        # 空数据源时前端必须能提示「这是合成数据」，否则用户会把随机价当真
+        resp["is_mock"] = True
+        # 端点走 asyncio.to_thread，ContextVar 在里面写不到调用方 ——
+        # 改用 quote 自带的 degrade_reason（在 worker 里已经带上）。
+        reasons = sorted({
+            str(it.get("degrade_reason"))
+            for it in items if it.get("degrade_reason")
+        })
+        resp["mock_reason"] = "; ".join(reasons) or _ds.last_source_error() or "数据源不可用"
+    return resp
 
 
 # ============================================================================
@@ -509,6 +614,30 @@ def _main_task(task_id: str):
         return _hot_mod._tasks.get(task_id)
     except Exception:
         return None
+
+
+def _require_run_intent(payload: dict) -> None:
+    """拒绝"没有任何分析意图"的请求，避免空 body 触发昂贵的四榜+LLM 任务。
+
+    ★ 探索模式修复：``POST /hot-analysis/run`` 收到 ``{}`` 时，所有字段都会套
+      默认值（hot_list_n=200、rounds=3），然后真的开始抓四榜并跑多轮 LLM。
+      一次误调用就会消耗数分钟上游配额，而调用方得不到"你没传参数"的反馈。
+
+    判定"有意图"：显式给了 ``hot_list_n`` 或 ``rounds``，或给了非空 ``stock_list``。
+    只带 UI 噪音字段（simple_report / inter_round_sleep 等）不算。
+    """
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是 JSON 对象")
+    if "hot_list_n" in payload or "rounds" in payload:
+        return
+    stocks = payload.get("stock_list")
+    if isinstance(stocks, list) and any(isinstance(x, str) and x.strip() for x in stocks):
+        return
+    raise HTTPException(
+        400,
+        "缺少分析参数：请至少提供 hot_list_n 或 rounds，或提供非空 stock_list；"
+        "空请求不会启动分析（避免误触发耗时的四榜抓取与多轮 LLM 调用）",
+    )
 
 
 def _build_run_request(src: dict, *, schema: Any = None) -> Any:
@@ -580,7 +709,7 @@ def _running_analysis_count(_hot_mod) -> int:
     return running
 
 
-def _persist_async_result(task_id: str, result: dict) -> None:
+def _persist_async_result(task_id: str, result: dict, user_id: str = "") -> None:
     """主项目 async 任务完成/取消时，把结果落库到 v2 历史库（与 /run 同步一致）。
 
     ★ 本轮修复(M3)：失败必须可观测 —— 之前 except 仅 logger.warning 把异常吞掉，
@@ -616,6 +745,9 @@ def _persist_async_result(task_id: str, result: dict) -> None:
             results=result.get("results", []),
             # ★ 迭代1：async 结果持久化 filtered_stocks（"未通过过滤"历史不丢失）
             filtered_stocks=result.get("filtered_stocks", []),
+            # ★ Round 17：async 路径此前丢归属（后台 watcher 拿不到 request，
+            #   身份随 watcher 参数传入）
+            user_id=user_id or "",
         )
     except Exception as e:
         # ★ 本轮修复：traceback 必须保留；写回任务字典让前端 GET /tasks/{task_id} 可见
@@ -625,12 +757,12 @@ def _persist_async_result(task_id: str, result: dict) -> None:
             t = _hot_mod._tasks.get(task_id)
             if t is not None:
                 t["persist_failed"] = True
-                t["persist_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+                t["persist_error"] = f"{type(e).__name__}: {_ds_errors.safe_error_text(e)}"
         except Exception as inner_e:
             logger.warning("[async-persist] task %s write-back failed: %s", task_id, inner_e)
 
 
-async def _watch_main_task_persist(task_id: str, timeout: float = 5400) -> None:
+async def _watch_main_task_persist(task_id: str, timeout: float = 5400, user_id: str = "") -> None:
     """轮询主项目任务直到终态，然后落库到 v2（SSE 客户端中途断开的兜底）。"""
     try:
         deadline = time.time() + timeout
@@ -641,7 +773,7 @@ async def _watch_main_task_persist(task_id: str, timeout: float = 5400) -> None:
             if task.get("phase") == "completed" or task.get("status") in ("ok", "failed", "cancelled", "timeout"):
                 result = task.get("result")
                 if isinstance(result, dict):
-                    _persist_async_result(task_id, result)
+                    _persist_async_result(task_id, result, user_id=user_id)
                 return
             await asyncio.sleep(3)
     except Exception as e:
@@ -660,6 +792,7 @@ async def hot_analysis_run_async(payload: dict, request: Request = None):
     try:
         _hot_mod = _load_main_hot_analysis()
         # ★ 探索期修复(500→400)：见 _build_run_request 的说明
+        _require_run_intent(payload)
         req = _build_run_request(payload)
         # ★ 探索期修复：并发上限（见 _running_analysis_count 的注释）。
         running = _running_analysis_count(_hot_mod)
@@ -671,11 +804,20 @@ async def hot_analysis_run_async(payload: dict, request: Request = None):
         resp = await _hot_mod.run_async_analysis(req)
         task_id = resp.get("task_id")
         if task_id:
+            # ★ Round 19：记归属——主项目 _tasks 不存 user_id，task_id 虽随机（48bit）
+            #   不可枚举，但可能经日志/SSE 泄漏。v2 侧记 task_id→owner，status/cancel/
+            #   stream 按会话收窄（无会话的本地模式不追踪，保持旧行为）。
+            _owner = _request_owner(request)
+            if _owner:
+                _TASK_OWNER[task_id] = (_owner, time.time())
+                _sweep_task_owner()
             # 后台兜底落库：即使 SSE 客户端中途断开也要写进 v2 历史库
             # ★ 探索期修复：create_task 的返回值必须持有引用 —— asyncio 只保留
             #   弱引用，任务可能在执行完之前被 GC 回收（"Task was destroyed but it
             #   is pending"）。放进模块级集合，done callback 里移除。
-            t = asyncio.create_task(_watch_main_task_persist(task_id))
+            t = asyncio.create_task(
+                _watch_main_task_persist(task_id, user_id=_request_owner(request))
+            )
             _BACKGROUND_TASKS.add(t)
             t.add_done_callback(_BACKGROUND_TASKS.discard)
         return resp
@@ -683,14 +825,16 @@ async def hot_analysis_run_async(payload: dict, request: Request = None):
         raise
     except Exception as e:
         logger.exception("run-async failed: %s", e)
-        raise HTTPException(500, f"启动失败: {str(e)[:200]}")
+        raise HTTPException(500, f"启动失败: {_ds_errors.safe_error_text(e)}")
 
 
 @router.get("/hot-analysis/run/{task_id}/stream")
-async def hot_analysis_stream(task_id: str):
+async def hot_analysis_stream(task_id: str, request: Request = None):
     """SSE 进度推送（★ 委托主项目 progress_queue；complete/partial 时落库到 v2）"""
     from fastapi.responses import StreamingResponse
     _hot_mod = _load_main_hot_analysis()
+    # ★ Round 19：归属收窄（SSE 推送的 result 含 LLM 私有分析）
+    _check_task_owner(task_id, request)
     task = _hot_mod._tasks.get(task_id)
     if not task:
         raise HTTPException(404, f"task {task_id} 不存在")
@@ -733,9 +877,11 @@ async def hot_analysis_stream(task_id: str):
 
 
 @router.get("/hot-analysis/tasks/{task_id}")
-async def hot_analysis_task_status(task_id: str):
+async def hot_analysis_task_status(task_id: str, request: Request = None):
     """轮询查询任务状态（★ 委托主项目 _tasks）"""
     _hot_mod = _load_main_hot_analysis()
+    # ★ Round 19：归属收窄（result 含 LLM 私有分析；404 不泄露存在性）
+    _check_task_owner(task_id, request)
     task = _hot_mod._tasks.get(task_id)
     if not task:
         raise HTTPException(404, f"task {task_id} 不存在")
@@ -759,8 +905,10 @@ async def hot_analysis_task_status(task_id: str):
 
 
 @router.post("/hot-analysis/run/{task_id}/cancel")
-async def hot_analysis_task_cancel(task_id: str):
+async def hot_analysis_task_cancel(task_id: str, request: Request = None):
     """取消后台任务（★ 委托主项目 cancel_analysis_task）"""
+    # ★ Round 19：归属收窄（知道 task_id 即可取消他人任务 → 拒绝）
+    _check_task_owner(task_id, request)
     try:
         _hot_mod = _load_main_hot_analysis()
         resp = await _hot_mod.cancel_analysis_task(task_id)
@@ -771,7 +919,7 @@ async def hot_analysis_task_cancel(task_id: str):
         raise
     except Exception as e:
         logger.exception("cancel failed: %s", e)
-        raise HTTPException(500, f"取消失败: {str(e)[:200]}")
+        raise HTTPException(500, f"取消失败: {_ds_errors.safe_error_text(e)}")
 
 
 # ============================================================================
@@ -795,7 +943,9 @@ def _clamp_sql_int(value: int, field: str, *, low: int = 1) -> int:
 
 
 @router.get("/hot-analysis/history")
-def hot_analysis_history(limit: int = Query(50, ge=1, le=200), offset: int = 0, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200)):
+def hot_analysis_history(limit: int = Query(50, ge=1, le=200), offset: int = 0,
+                        page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200),
+                        request: Request = None):
     # 兼容两种调用：limit+offset（旧）或 page+page_size（新）
     # ★ Round 19 修复(H3)：旧启发式 (page_size==20 and page==1) 会命中前端默认参数
     #   导致第一页返回 50 条、后续页返回 20 条的分页错乱。
@@ -811,7 +961,9 @@ def hot_analysis_history(limit: int = Query(50, ge=1, le=200), offset: int = 0, 
     if page_eff > 10_000_000:
         # 再大的页码对任何真实数据集都无意义，直接空页比打爆 SQL 好
         return {"items": [], "total": 0, "page": page_eff, "page_size": page_size_eff}
-    runs, total = db_history.get_analysis_history(page=page_eff, page_size=page_size_eff)
+    runs, total = db_history.get_analysis_history(
+        page=page_eff, page_size=page_size_eff, user_id=_request_owner(request)
+    )
     return {
         "items": runs,
         "total": total,
@@ -821,30 +973,64 @@ def hot_analysis_history(limit: int = Query(50, ge=1, le=200), offset: int = 0, 
 
 
 @router.get("/hot-analysis/history/{run_id}")
-def hot_analysis_history_detail(run_id: int):
+def hot_analysis_history_detail(run_id: int, request: Request = None):
     # ★ 探索期修复：超长 run_id 传进 SQL 会抛 OverflowError → 500
     run_id = _clamp_sql_int(run_id, "run_id")
-    run = db_history.get_analysis_run(run_id)
+    # 按会话归属过滤：否则任何登录用户枚举 id 就能读他人分析报告
+    run = db_history.get_analysis_run(run_id, user_id=_request_owner(request))
     if not run:
         raise HTTPException(404, "run 不存在")
     return run
 
 
 @router.delete("/hot-analysis/history/{run_id}")
-def hot_analysis_history_delete(run_id: int):
+def hot_analysis_history_delete(run_id: int, request: Request = None):
     run_id = _clamp_sql_int(run_id, "run_id")
-    if not db_history.delete_analysis_run(run_id):
+    # ★ Round 17：删除端点此前不按归属收窄 —— 已知他人 run_id 即可删其历史。
+    #   None（无会话 → 全部）保持本地模式；有会话时收窄到本人，404 不泄露存在性。
+    if not db_history.delete_analysis_run(run_id, user_id=_owner_scope_or_none(request)):
         raise HTTPException(404, "run 不存在")
     return {"deleted": run_id}
 
 
+def _request_owner(request: Optional[Request]) -> str:
+    """请求归属用户（自选股/历史/模板/定时任务共用）。
+
+    会话身份是唯一来源；无会话（`ADMIN_AUTH_ENABLED=false` 的本地模式）时
+    归到 `''` 这个历史遗留桶 —— 与旧版"所有人共用一份"的行为一致，
+    而不是把数据错算给某个用户。
+
+    **显式传 `?user_id=` 不足以决定归属**：那正是旧的越权路径。
+    """
+    if request is None:
+        return ""
+    principal = getattr(getattr(request, "state", None), "current_user", None)
+    if principal is not None:
+        return str(getattr(principal, "id", "") or "")
+    sid = getattr(getattr(request, "state", None), "user_id", None)
+    return str(sid or "")
+
+
+# 自选股代码：A 股 / 港股 / 美股，允许 .SH/.SZ 后缀。用于挡住超长串与
+# SQL 片段这类会在表格、行情请求、导出里继续流通的垃圾输入。
+_WATCHLIST_CODE_RE = re.compile(r"[A-Za-z0-9.]{2,16}")
+_WATCHLIST_NAME_MAX = 40
+_WATCHLIST_NOTES_MAX = 200
+
+
 @router.get("/hot-analysis/watchlist")
-def hot_analysis_watchlist():
-    return {"items": db_history.get_watchlist()}
+def hot_analysis_watchlist(request: Request = None):
+    """当前用户的自选股。
+
+    ★ 本轮修复(横向越权)：此前直接 `get_watchlist()` 返回**全表**，且表里
+      根本没有 user_id 列 —— 实测三个账号看到完全相同的一份数据。
+    """
+    uid = _request_owner(request)
+    return {"items": db_history.get_watchlist(uid)}
 
 
 @router.post("/hot-analysis/watchlist")
-def hot_analysis_watchlist_add(payload: dict):
+def hot_analysis_watchlist_add(payload: dict, request: Request = None):
     code = payload.get("code")
     name = payload.get("name", "")
     notes = payload.get("notes", "")
@@ -857,24 +1043,64 @@ def hot_analysis_watchlist_add(payload: dict):
             continue
         if not isinstance(value, str):
             raise HTTPException(400, f"{field} 必须是字符串")
-    wid = db_history.add_to_watchlist(code, name, notes)
+    # 只校验非空时，190 个 'x' 与 `'; DROP TABLE x; --` 都进得了库（实测），
+    # 随后被原样渲染到自选表格、并发给行情接口。绑定参数挡住了注入，但非法
+    # 代码在后续每条消费路径上都是垃圾输入，应在入口拒绝。
+    code = code.strip()
+    if not _WATCHLIST_CODE_RE.fullmatch(code):
+        raise HTTPException(400, "code 格式不合法（例：600519 / hk00700 / AAPL）")
+    name = (name or "").strip()
+    notes = (notes or "").strip()
+    if len(name) > _WATCHLIST_NAME_MAX:
+        raise HTTPException(400, f"name 过长（上限 {_WATCHLIST_NAME_MAX} 字符）")
+    if len(notes) > _WATCHLIST_NOTES_MAX:
+        raise HTTPException(400, f"notes 过长（上限 {_WATCHLIST_NOTES_MAX} 字符）")
+    wid = db_history.add_to_watchlist(code, name, notes, _request_owner(request))
     return {"watchlist_id": wid}
 
 
 @router.delete("/hot-analysis/watchlist/{code}")
-def hot_analysis_watchlist_remove(code: str):
-    if not db_history.remove_from_watchlist(code):
+def hot_analysis_watchlist_remove(code: str, request: Request = None):
+    if not db_history.remove_from_watchlist(code, _request_owner(request)):
         raise HTTPException(404, "不在自选股")
     return {"removed": code}
 
 
+_ANALYSIS_CONFIG_NUMERIC_BOUNDS = {
+    "hot_list_n": (20, 1000),
+    "max_intersection": (1, 300),
+    "rounds": (1, 5),
+    "max_runtime_seconds": (30, 200000),
+    "inter_round_sleep": (0, 10),
+    "llm_timeout_seconds": (30, 600),
+    "min_score": (0, 100),
+    "max_concurrency": (1, 8),
+}
+
+
+def _validate_analysis_config(config: dict) -> None:
+    import math
+
+    for field, (low, high) in _ANALYSIS_CONFIG_NUMERIC_BOUNDS.items():
+        if field not in config:
+            continue
+        try:
+            value = float(config[field])
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"config.{field} 必须是数字")
+        if not math.isfinite(value):
+            raise HTTPException(400, f"config.{field} 必须是有限数字")
+        if value < low or value > high:
+            raise HTTPException(400, f"config.{field} 必须在 {low}~{high} 之间，got {value}")
+
+
 @router.get("/hot-analysis/templates")
-def hot_analysis_templates():
-    return {"items": db_history.get_templates()}
+def hot_analysis_templates(request: Request = None):
+    return {"items": db_history.get_templates(_request_owner(request))}
 
 
 @router.post("/hot-analysis/templates")
-def hot_analysis_templates_save(payload: dict):
+def hot_analysis_templates_save(payload: dict, request: Request = None):
     name = payload.get("name")
     config = payload.get("config", {})
     if not name:
@@ -888,24 +1114,28 @@ def hot_analysis_templates_save(payload: dict):
         raise HTTPException(400, "description 必须是字符串")
     if not isinstance(config, dict):
         raise HTTPException(400, "config 必须是对象")
-    tid = db_history.save_template(name.strip(), config, description or "", payload.get("is_default", False))
+    _validate_analysis_config(config)
+    tid = db_history.save_template(
+        name.strip(), config, description or "", payload.get("is_default", False),
+        user_id=_request_owner(request),
+    )
     return {"id": tid}
 
 
 @router.delete("/hot-analysis/templates/{template_id}")
-def hot_analysis_templates_delete(template_id: int):
-    if not db_history.delete_template(template_id):
+def hot_analysis_templates_delete(template_id: int, request: Request = None):
+    if not db_history.delete_template(template_id, user_id=_request_owner(request)):
         raise HTTPException(404, "template 不存在")
     return {"deleted": template_id}
 
 
 @router.get("/hot-analysis/scheduled-tasks")
-def hot_analysis_scheduled_tasks():
-    return {"items": db_history.get_scheduled_tasks()}
+def hot_analysis_scheduled_tasks(request: Request = None):
+    return {"items": db_history.get_scheduled_tasks(_request_owner(request))}
 
 
 @router.post("/hot-analysis/scheduled-tasks")
-def hot_analysis_scheduled_tasks_save(payload: dict):
+def hot_analysis_scheduled_tasks_save(payload: dict, request: Request = None):
     name = payload.get("name")
     cron_expr = payload.get("cron_expr")
     config = payload.get("config", {})
@@ -924,25 +1154,7 @@ def hot_analysis_scheduled_tasks_save(payload: dict):
         raise HTTPException(400, "config 必须是对象")
     # ★ 边界必须与 api/v1/schemas/hot_analysis.py 的 HotAnalysisRunRequest 一致，
     #   否则"保存成功、触发时才 422" —— 用户要等下一个 cron 周期才发现配置无效。
-    _NUMERIC_BOUNDS = {
-        "hot_list_n": (20, 1000),
-        "max_intersection": (1, 300),
-        "rounds": (1, 5),
-        "max_runtime_seconds": (30, 200000),
-        "inter_round_sleep": (0, 10),
-        "llm_timeout_seconds": (30, 600),
-        "min_score": (0, 100),
-        "max_concurrency": (1, 8),
-    }
-    for field, (low, high) in _NUMERIC_BOUNDS.items():
-        if field not in config:
-            continue
-        try:
-            value = float(config[field])
-        except (TypeError, ValueError):
-            raise HTTPException(400, f"config.{field} 必须是数字")
-        if value < low or value > high:
-            raise HTTPException(400, f"config.{field} 必须在 {low}~{high} 之间，got {value}")
+    _validate_analysis_config(config)
     # ★ Round 49 修复：保存前校验 cron 表达式合法性（与 /cron/user-jobs 对齐）。
     #   旧实现无校验 → 非法 cron 静默入库，resync_user_scheduled_tasks 解析失败仅
     #   log warning，任务永不执行且用户无感知（保存时显示成功）。这里用
@@ -956,7 +1168,9 @@ def hot_analysis_scheduled_tasks_save(payload: dict):
     else:
         raise HTTPException(400, "cron 表达式格式错误（需非空字符串）")
     try:
-        tid = db_history.save_scheduled_task(name, cron_expr, config, enabled, task_id)
+        tid = db_history.save_scheduled_task(
+            name, cron_expr, config, enabled, task_id, user_id=_request_owner(request)
+        )
     except ValueError as e:
         # ★ Round 21：save_scheduled_task 更新不存在的 task_id 时抛 ValueError → 400
         raise HTTPException(400, str(e))
@@ -969,9 +1183,17 @@ def hot_analysis_scheduled_tasks_save(payload: dict):
     return {"id": tid}
 
 
+def _owner_scope_or_none(request: Optional[Request]) -> Optional[str]:
+    """有会话 → 返回归属 user_id（收窄）；无会话（本地模式）→ None（不收窄，保持旧行为）。"""
+    if request is not None and getattr(request.state, "current_user", None) is not None:
+        return _request_owner(request)
+    return None
+
+
 @router.delete("/hot-analysis/scheduled-tasks/{task_id}")
-def hot_analysis_scheduled_tasks_delete(task_id: int):
-    if not db_history.delete_scheduled_task(task_id):
+def hot_analysis_scheduled_tasks_delete(task_id: int, request: Request = None):
+    # ★ Round 17：删除端点此前无归属收窄 —— 已知他人 task_id 即可删。
+    if not db_history.delete_scheduled_task(task_id, user_id=_owner_scope_or_none(request)):
         raise HTTPException(404, "task 不存在")
     # ★ Round 20 升级：删除后同步 APScheduler
     try:
@@ -1037,9 +1259,11 @@ def _spawn_scheduled_watcher(sched_task_id: int, analysis_task_id: str) -> None:
 
 
 @router.post("/hot-analysis/scheduled-tasks/{task_id}/run")
-async def hot_analysis_scheduled_tasks_run(task_id: int):
+async def hot_analysis_scheduled_tasks_run(task_id: int, request: Request = None):
     """手动触发定时任务（★ Round 15：委托主项目 run_async_analysis，非阻塞 + 真实进度）"""
-    task = db_history.get_scheduled_task(task_id)
+    # ★ Round 17：触发端点此前无归属收窄 —— 已知他人 task_id 即可触发其任务
+    #   （消耗对方 LLM 额度 / 以其身份产生分析）。有会话时收窄到本人，404 不泄露存在性。
+    task = db_history.get_scheduled_task(task_id, user_id=_owner_scope_or_none(request))
     if not task:
         raise HTTPException(404, "task 不存在")
     config = task.get("config", {}) or {}
@@ -1071,7 +1295,7 @@ async def hot_analysis_scheduled_tasks_run(task_id: int):
     except Exception as e:
         logger.exception("scheduled trigger failed: %s", e)
         db_history.update_task_run(task_id, "error")
-        raise HTTPException(500, f"触发失败: {str(e)[:200]}")
+        raise HTTPException(500, f"触发失败: {_ds_errors.safe_error_text(e)}")
 
 
 # ============================================================================
@@ -1146,11 +1370,24 @@ def market_review_export_alias(review_date: str):
 
 
 def _safe_review_date(review_date: str) -> str:
-    """★ Round 4 修复：防止 review_date 被用于注入 header / 文件名"""
+    """校验并归一化 review_date。
+
+    两道关：
+    1. 形状（YYYY-MM-DD）—— 防止被用于注入 header / 文件名（Round 4）；
+    2. **真实存在** —— `9999-99-99` / `2026-13-01` 形状合法但日期不存在，
+       只做正则会让它们落到「查库查不到 → 404 复盘不存在」，
+       把「格式错误」和「那天没数据」混成同一种响应。
+    """
     import re
-    m = re.fullmatch(r"\d{4}-\d{2}-\d{2}", review_date)
+    from datetime import date as _d
+
+    m = re.fullmatch(r"\d{4}-\d{2}-\d{2}", review_date or "")
     if not m:
         raise HTTPException(400, "review_date 必须是 YYYY-MM-DD")
+    try:
+        _d.fromisoformat(m.group(0))
+    except ValueError:
+        raise HTTPException(400, "review_date 不是有效日期")
     return m.group(0)
 
 
@@ -1269,6 +1506,38 @@ def market_review_list_with_suffix(limit: int = Query(30, ge=1, le=100), page: i
 
 
 @router.get("/market-review")
+def _normalize_stored_review(row: dict) -> dict:
+    """把历史脏数据在**展示层**纠正，不改库。
+
+    ★ 探索模式修复：``summary`` 是生成时落库的字符串。在评分修复之前生成的
+      degraded 记录仍写着「弱势｜30.0/100｜上涨 0 / 下跌 0」——盘面宽度根本没
+      抓到，却给出了看空结论。历史页会原样渲染这个字符串，假结论就此永久留存。
+
+    只对「有 breadth 字段且 total=0」的行改写；有真实数据的历史行原样返回。
+    """
+    if not isinstance(row, dict):
+        return row
+    breadth = row.get("breadth")
+    if not isinstance(breadth, dict):
+        return row
+    if int(breadth.get("total") or 0) > 0:
+        return row
+
+    out = dict(row)
+    out["signals"] = {
+        "available": False,
+        "score": None,
+        "tag": "数据不足",
+        "advice": "盘面宽度数据不可用（数据源抓取失败），本次不给出方向性结论。",
+    }
+    out["summary"] = (
+        f"数据不足｜盘面宽度不可用"
+        f"｜上涨 {breadth.get('advance', 0)} / 下跌 {breadth.get('decline', 0)}"
+        f"（status={row.get('status', 'degraded')}）"
+    )
+    return out
+
+
 def market_review_list(limit: int = Query(30, ge=1, le=100), page: int = 1, page_size: Optional[int] = Query(None, ge=1, le=100), region: Optional[str] = None):
     """复盘历史列表（兼容 limit 与 page_size 两种命名）
 
@@ -1279,6 +1548,7 @@ def market_review_list(limit: int = Query(30, ge=1, le=100), page: int = 1, page
     """
     effective_size = page_size if page_size is not None else limit
     items, total = db_history.get_market_review_list(page=page, page_size=effective_size, region=region)
+    items = [_normalize_stored_review(it) for it in items]
     return {
         "items": items,
         "total": total,
@@ -1289,15 +1559,22 @@ def market_review_list(limit: int = Query(30, ge=1, le=100), page: int = 1, page
 
 @router.get("/market-review/{review_date}")
 def market_review_get(review_date: str):
-    """取某日复盘"""
+    """取某日复盘。
+
+    ★ 先校验日期格式：`abc` / `9999-99-99` 是**格式非法**（400），
+    不是「该日没有复盘」（404）。同文件的 `/export` `/pdf` 早就这么做了，
+    详情端点漏了 —— 用户看到 404 会以为「那天确实没生成过」。
+    """
+    review_date = _safe_review_date(review_date)
     review = db_history.get_market_review(review_date)
     if not review:
         raise HTTPException(404, f"{review_date} 复盘不存在")
-    return review
+    return _normalize_stored_review(review)
 
 
 @router.delete("/market-review/{review_date}")
 def market_review_delete(review_date: str):
+    review_date = _safe_review_date(review_date)
     if not db_history.delete_market_review(review_date):
         raise HTTPException(404, f"{review_date} 复盘不存在")
     return {"deleted": review_date}

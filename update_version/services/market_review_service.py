@@ -390,8 +390,43 @@ def _compute_sectors() -> Dict[str, Any]:
     }
 
 
+def _build_summary(breadth: Dict[str, Any], signals: Dict[str, Any], status: str) -> str:
+    """一句话摘要。
+
+    ★ 探索模式修复：无宽度数据时不得拼出「弱势｜30.0/100」这类假结论。
+    """
+    if not signals.get("available") or int(breadth.get("total") or 0) <= 0:
+        return (
+            f"数据不足｜盘面宽度不可用"
+            f"｜上涨 {breadth.get('advance', 0)} / 下跌 {breadth.get('decline', 0)}"
+            f"（status={status}）"
+        )
+    return (
+        f"{signals.get('tag', '-')}｜{signals.get('score', 0)}/100｜"
+        f"上涨 {breadth.get('advance', 0)} / 下跌 {breadth.get('decline', 0)}"
+    )
+
+
 def _compute_signals(breadth: Dict[str, Any], indices: Dict[str, Any]) -> Dict[str, Any]:
-    """综合宽度 + 指数，给出盘面信号 + 操作建议（确定性规则，0 LLM）。"""
+    """综合宽度 + 指数，给出盘面信号 + 操作建议（确定性规则，0 LLM）。
+
+    ★ 探索模式修复(无数据也编结论)：宽度全 0 时 ``advance_ratio=0`` 会落进
+      "极端下跌"分支扣 20 分，从 50 起算得 30 分并被判成「弱势」。实测
+      2026-11-14 的 degraded 记录就是「弱势｜30.0/100｜上涨 0 / 下跌 0」——
+      把抓取失败包装成了一个看似可信的看空结论。宽度是这套评分的唯一输入，
+      没有宽度就不下结论。
+    """
+    total = int(breadth.get("total") or 0)
+    if total <= 0:
+        return {
+            "available": False,
+            "score": None,
+            "tag": "数据不足",
+            "advice": "盘面宽度数据不可用（数据源抓取失败），本次不给出方向性结论。",
+            "advance_ratio": None,
+            "limit_diff": None,
+        }
+
     score = 50.0
     adv = breadth.get("advance_ratio", 0) or 0
     if adv >= 70:
@@ -427,6 +462,7 @@ def _compute_signals(breadth: Dict[str, Any], indices: Dict[str, Any]) -> Dict[s
     else:
         tag, advice = "弱势", "防守为主，降低风险敞口"
     return {
+        "available": True,
         "score": round(score, 1),
         "tag": tag,
         "advice": advice,
@@ -449,7 +485,11 @@ def _render_markdown(payload: Dict[str, Any]) -> str:
     lines.append(f"# 🎯 大盘复盘 {review_date}")
     lines.append("")
     signals = payload.get("signals", {})
-    lines.append(f"**盘面信号**：{signals.get('score', 0)}/100（{signals.get('tag', '-')}）")
+    # 无数据时 score 为 None：报告里也必须写"数据不足"，不能印成 0/100
+    if signals.get("available") and signals.get("score") is not None:
+        lines.append(f"**盘面信号**：{signals.get('score')}/100（{signals.get('tag', '-')}）")
+    else:
+        lines.append(f"**盘面信号**：数据不足（{signals.get('tag', '数据不足')}）")
     lines.append(f"**操作建议**：{signals.get('advice', '-')}")
     lines.append("")
 
@@ -575,9 +615,11 @@ def _build_payload(review_date: str, region: str = "cn") -> Tuple[Dict[str, Any]
 
     signals = _compute_signals(breadth, indices)
 
-    # 状态判定：indices 与 stocks 任一成功就算 "ok"，否则 degraded
-    has_real_data = bool(indices) or bool(stocks)
-    status = "ok" if has_real_data else "degraded"
+    # 状态判定：必须**盘面宽度**可用才算 ok。
+    # 只有指数、没有宽度时，盘面结论不可用 → degraded（此前用
+    # `bool(indices) or bool(stocks)` 会造成"有指数就算 ok"的误导）。
+    has_breadth = int(breadth.get("total") or 0) > 0
+    status = "ok" if has_breadth else "degraded"
 
     payload: Dict[str, Any] = {
         "review_date": review_date,
@@ -591,10 +633,7 @@ def _build_payload(review_date: str, region: str = "cn") -> Tuple[Dict[str, Any]
         "stocks_fetch_seconds": round(stocks_duration, 3),
     }
     payload["report_markdown"] = _render_markdown(payload)
-    payload["summary"] = (
-        f"{signals.get('tag', '-')}｜{signals.get('score', 0)}/100｜"
-        f"上涨 {breadth.get('advance', 0)} / 下跌 {breadth.get('decline', 0)}"
-    )
+    payload["summary"] = _build_summary(breadth, signals, status)
     payload["duration_seconds"] = round(time.time() - started, 3)
     return payload, warnings
 

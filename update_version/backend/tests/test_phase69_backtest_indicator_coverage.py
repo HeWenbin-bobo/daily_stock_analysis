@@ -65,6 +65,27 @@ def test_every_dsl_ma_period_actually_trades(period: int) -> None:
     )
 
 
+def test_close_can_cross_a_moving_average() -> None:
+    """The documented 'close above MA20' strategy must compare two series."""
+    dsl = be.normalize_dsl({
+        "entry": [{"indicator": "close", "operator": "cross_above",
+                   "compare_indicator": "ma", "compare_period": 20}],
+        "exit": [{"indicator": "close", "operator": "cross_below",
+                  "compare_indicator": "ma", "compare_period": 20}],
+        "hold_days": 0,
+    })
+    result = be._execute_backtest(_kline(400), dsl, 1_000_000.0)
+    assert result["total_trades"] > 0
+
+
+def test_hyperopt_does_not_tune_a_comparison_period_as_a_threshold() -> None:
+    dsl = {"entry": [{"indicator": "close", "compare_indicator": "ma",
+                      "compare_period": 20, "operator": ">"}], "exit": []}
+    assert [s["key"] for s in he._build_search_space(dsl)] == [
+        "entry.0.compare_period", "stop_loss_pct", "take_profit_pct", "hold_days"
+    ]
+
+
 def test_on_demand_ma_matches_precomputed_ma() -> None:
     """The on-demand series must be identical to the precomputed one."""
     dsl_precomputed = _ma_dsl(20)  # 20 在固定预计算列表里

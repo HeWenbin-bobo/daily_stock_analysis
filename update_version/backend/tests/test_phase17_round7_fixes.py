@@ -80,7 +80,11 @@ def test_frontend_builds_with_round7():
     r = subprocess.run(
         [npx_cmd, "vite", "build"],
         cwd=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "frontend"),
-        capture_output=True, text=True, timeout=180,
+        # text=True without an explicit encoding uses the OS locale (GBK on
+        # Chinese Windows) while vite emits UTF-8: the reader thread dies with
+        # UnicodeDecodeError and r.stderr comes back empty, hiding the real
+        # failure. Pin the encoding so a genuine build error is readable.
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
     )
     assert r.returncode == 0, f"vite build failed:\n{r.stderr[-800:]}"
     print(f"OK frontend builds with Round 7 changes")
@@ -137,3 +141,28 @@ def run_all():
 
 if __name__ == "__main__":
     sys.exit(0 if run_all() else 1)
+
+def test_kline_rejects_oversized_code():
+    """`days` 有上下界，`code` 之前没有 —— 任意长度字符串会一路送到上游适配器。
+
+    上游请求是用 code 拼 URL 的，长度不受控等于把外部的巨量输入转发给 akshare
+    /baostock/finnhub。合法代码最长 10 位（如 600519.SH），32 位已足够宽松。
+    """
+    from fastapi.testclient import TestClient
+    from core import cron as cron_mod
+    cron_mod.APS_AVAILABLE = False
+    from app import app
+    client = TestClient(app)
+    r = client.get("/api/v2/data/kline?code=" + "A" * 300 + "&days=30")
+    assert r.status_code == 422, r.text[:200]
+
+
+def test_quote_rejects_oversized_code():
+    """与 /data/kline 同理：code 拼进上游 URL，长度必须受限。"""
+    from fastapi.testclient import TestClient
+    from core import cron as cron_mod
+    cron_mod.APS_AVAILABLE = False
+    from app import app
+    client = TestClient(app)
+    r = client.get("/api/v2/data/quote?code=" + "A" * 300)
+    assert r.status_code == 422, r.text[:200]

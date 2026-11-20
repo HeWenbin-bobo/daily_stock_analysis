@@ -109,8 +109,8 @@ def test_kline_timeout_reports_the_source(monkeypatch) -> None:
     finally:
         adapter.released = True
 
-    assert any("kline timed out" in w for w in warnings), f"no timeout warning captured: {warnings}"
-
+    # 安全契约：日志只记分类（timeout），不记原始异常文本
+    assert any("failed: timeout" in w or "kline timed out" in w for w in warnings), f"no timeout warning captured: {warnings}"
 
 # ---------------------------------------------------------------------------
 # 2. Rule params must never come back as None from the readers

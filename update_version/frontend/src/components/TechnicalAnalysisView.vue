@@ -8,13 +8,14 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import {
   NCard, NInput, NButton, NSpace, NText, NTag, NAlert, NSpin, NSelect,
-  NDataTable, NGrid, NGi, NEmpty, NInputNumber,
+  NDataTable, NGrid, NGi, NEmpty, NInputNumber, NAutoComplete,
 } from 'naive-ui'
 import axios, { AxiosError } from 'axios'
 import {
   analyzePeakTrough,
   getIndicator,
   getLLMInsight,
+  searchStocks,
   v2Http,
   type PeakTroughResponse,
   type PeakTroughSegment,
@@ -56,6 +57,47 @@ const code = ref('600519')
 const period = ref<'daily' | 'weekly' | 'monthly' | 'quarterly' | 'yearly'>('daily')
 const days = ref(365)
 const windowSize = ref(3)
+// 搜索联想：输入代码前缀或中文名时给出候选（移植自 v1 的搜索能力）
+const searchOptions = ref<{ label: string; value: string }[]>([])
+const searching = ref(false)
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+
+function onCodeInput(value: string): void {
+  code.value = value
+  if (searchTimer) clearTimeout(searchTimer)
+  const query = value.trim()
+  if (query.length < 2) {
+    searchOptions.value = []
+    return
+  }
+  searchTimer = setTimeout(async () => {
+    searching.value = true
+    try {
+      const items = await searchStocks(query)
+      // 选中后写回代码，避免把"名称"直接发给后端
+      searchOptions.value = items.map(i => ({
+        label: `${i.code} ${i.name}${i.market !== 'a' ? ` (${i.market})` : ''}`,
+        value: i.code,
+      }))
+    } catch {
+      searchOptions.value = []
+    } finally {
+      searching.value = false
+    }
+  }, 300)
+}
+
+function onCodeSelect(value: string): void {
+  code.value = value
+  searchOptions.value = []
+}
+
+/** 回车：候选下拉打开时交给 NAutoComplete 自己选，否则直接分析 */
+function onSearchEnter(event: KeyboardEvent): void {
+  if (searchOptions.value.length > 0) return
+  event.preventDefault()
+  void runAnalysis()
+}
 const indicatorType = ref<'MACD' | 'BOLL' | 'KDJ'>('MACD')
 
 const loading = ref(false)
@@ -70,6 +112,8 @@ const indicator = ref<IndicatorResponse | null>(null)
 const insight = ref<string | null>(null)
 
 const isMock = ref(false)
+// 降级原因（来自后端 mock_reason / /data/health 的 last_error），用于替代笼统的"沙箱"文案
+const mockReason = ref('')
 
 // ECharts 实例
 const chartContainer = ref<HTMLDivElement | null>(null)
@@ -117,7 +161,20 @@ async function runAnalysis(): Promise<void> {
   insight.value = null
   peakTrough.value = null
   indicator.value = null
+  // 先清空上一只股票的结果：否则请求失败或无数据时，旧 K 线/统计仍留在
+  // 页面上，用户会以为看的是刚输入的代码（实测输入 ZZZZZZ 后仍显示茅台价格）。
+  kline.value = []
   isMock.value = false
+  mockReason.value = ''
+
+  const target = code.value.trim()
+  if (!target) {
+    errorMsg.value = '请输入股票代码或名称'
+    loading.value = false
+    return
+  }
+  // 去掉首尾空白，避免把 " 600519" 当代码发出去
+  code.value = target
 
   try {
     // 1) K 线
@@ -132,6 +189,7 @@ async function runAnalysis(): Promise<void> {
     }
     kline.value = k
     if (kresp.data.is_mock) isMock.value = true
+    if (kresp.data.mock_reason) mockReason.value = String(kresp.data.mock_reason)
 
     // 2) 波峰波谷
     const pt = await analyzePeakTrough({
@@ -142,7 +200,7 @@ async function runAnalysis(): Promise<void> {
     })
     if (_isStale(seq)) return
     peakTrough.value = pt
-    if (pt.is_mock) isMock.value = true
+    if (pt.is_mock) { isMock.value = true; if ((pt as any).mock_reason) mockReason.value = String((pt as any).mock_reason) }
     renderKline()
 
     // 3) 指标
@@ -433,7 +491,22 @@ onBeforeUnmount(() => {
     <n-card :bordered="false" style="border-radius: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.06)">
       <n-space align="center" wrap :size="[12, 12]">
         <n-text strong style="font-size: 16px">📐 技术分析</n-text>
-        <n-input v-model:value="code" placeholder="股票代码" aria-label="股票代码" style="width: 120px" />
+        <!-- NAutoComplete 的内部输入会消费 Enter（用于选中候选），组件上的
+             @keydown/@keyup 因此拿不到这个按键。在容器上用原生捕获阶段监听，
+             候选未选中时按回车仍能直接发起分析。 -->
+        <div style="width: 220px" @keydown.enter.capture="onSearchEnter">
+          <n-auto-complete
+            :value="code"
+            :options="searchOptions"
+            :loading="searching"
+            placeholder="代码或名称，如 6005 / 茅台 / AAPL"
+            aria-label="股票代码或名称"
+            style="width: 220px"
+            :get-show="() => true"
+            @update:value="onCodeInput"
+            @select="onCodeSelect"
+          />
+        </div>
         <n-select v-model:value="period" :options="PERIOD_OPTIONS" aria-label="周期选择" style="width: 100px" />
         <n-input-number v-model:value="days" :min="30" :max="2000" :step="30" aria-label="数据天数" style="width: 120px" />
         <n-input-number v-model:value="windowSize" :min="1" :max="10" :step="1" aria-label="波峰波谷窗口" style="width: 90px" />
@@ -447,7 +520,7 @@ onBeforeUnmount(() => {
         <n-button class="btn-export" :disabled="!peakTrough" @click="exportJSON" aria-label="导出 JSON" size="small">📄 JSON</n-button>
       </n-space>
       <n-alert v-if="isMock" type="warning" :show-icon="true" style="margin-top: 12px" closable @close="isMock = false">
-        当前为沙箱/离线环境，展示的是合成数据（数据源不可用时的 mock 回退）。
+        当前展示的是合成数据（数据源不可用时的回退）。<template v-if="mockReason"><br />原因：{{ mockReason }}</template>
       </n-alert>
     </n-card>
 

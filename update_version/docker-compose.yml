@@ -52,9 +52,13 @@ services:
       - TZ=Asia/Shanghai
       - V4_HOST=0.0.0.0
       - V4_PORT=8002
-      # 根 .env 的 DATABASE_PATH=./data/... 是相对路径，容器里相对 /app 解析，
-      # 正好落在下面挂载的 /app/data 上；这里显式写死是为了不随 .env 漂移。
-      - DATABASE_PATH=/app/data/stock_analysis.db
+      # 主项目业务库独立持久化，不能与只读认证共享卷混用。
+      - DATABASE_PATH=/app/update_version/backend/data/stock_analysis.db
+      # 只有账户、会话与人机校验读取主应用认证目录。
+      - V4_MAIN_DATABASE_PATH=/app/update_version/backend/data/stock_analysis.db
+      - DSA_AUTH_DATA_DIR=/app/data
+      - V4_DB_PATH=/app/update_version/backend/data/v2_dev.db
+      - V4_HISTORY_PATH=/app/update_version/data/history.db
       # 跨端口共享主应用登录：浏览器只访问 8002，Cookie 与业务请求保持同源。
       - DSA_AUTH_SERVICE_URL=http://host.docker.internal:${API_PORT:-8000}
       - DSA_AUTH_UI_URL=${DSA_AUTH_UI_URL:-}

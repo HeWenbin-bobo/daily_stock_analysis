@@ -51,6 +51,16 @@ def test_bad_template_description_is_400(bad) -> None:
     assert "description" in r.json()["detail"]
 
 
+@pytest.mark.parametrize("bad", ["abc", [], {}, "nan", "inf"])
+def test_non_numeric_or_non_finite_template_rounds_is_400(bad) -> None:
+    r = _client().post(
+        "/api/v1/hot-analysis/templates",
+        json={"name": "bad-rounds", "config": {"rounds": bad}},
+    )
+    assert r.status_code == 400, r.text
+    assert "config.rounds" in r.json()["detail"]
+
+
 def test_valid_template_is_saved() -> None:
     r = _client().post(
         "/api/v1/hot-analysis/templates",

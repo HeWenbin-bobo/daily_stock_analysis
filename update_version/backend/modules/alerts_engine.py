@@ -223,7 +223,10 @@ def list_rules(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         cur = conn.cursor()
         sql = "SELECT * FROM alert_rule"
         params: list = []
-        if user_id:
+        # ★ Round 17：`if user_id:` 对 "" 是 falsy → 普通登录用户（_read_scope
+        #   返回本人 id，但 '' 桶本地模式返回 ""）会跳过 WHERE 读到全表。
+        #   None=内部/超管全表；""= '' 遗留桶（本地模式）；其余=该用户。
+        if user_id is not None:
             sql += " WHERE user_id=?"
             params.append(user_id)
         sql += " ORDER BY created_at DESC"
@@ -360,7 +363,8 @@ def list_triggers(
         cur = conn.cursor()
         sql = "SELECT * FROM alert_trigger WHERE 1=1"
         params: list = []
-        if user_id:
+        # ★ Round 17：同 list_rules —— "" 是 falsy 会跳过收窄读到全表。
+        if user_id is not None:
             sql += " AND user_id=?"
             params.append(user_id)
         if rule_id:
