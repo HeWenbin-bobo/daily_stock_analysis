@@ -334,6 +334,11 @@ CI 通过只能说明自动检查通过，不能替代人工语义收敛，也�
 - **修一处、查全仓同族**：发现一个护栏缺口（如 `if user_id:` falsy、`user_id` 裸读 query、按 id 直读无归属），先 grep 全仓库同类写法再逐个修，不要只修报告点名的那一处——同族反模式往往散布在多个模块。
 - **后台异步任务的归属要随任务携带**：`asyncio.create_task` / 守护线程里的 watcher 拿不到原始 request，身份必须在派发时作为参数传入；落库/回调用的是任务里的身份，不是当前请求的。
 - **应用关闭要清理自建后台任务**：lifespan/`atexit` 里除了停调度器，还要 cancel 自己 `asyncio.create_task` 出来的 watcher/落库任务，否则进程退出时进行中的结果被静默丢弃。守护线程用 `daemon=True` 并确保内部有终态兜底。
+- **mock 数据必须标记，绝不冒充真实数据**：数据源降级时返回的 `name=模拟{code}` 会被下游当真实股票名渲染；必须透传 `is_mock` + `mock_reason`，前端显示「行情降级，名称不可用」而非假名。
+- **降级原因必须可诊断且并发安全**：用 `contextvars` 隔离每个请求的失败原因，进程级单值会被并发请求互相覆盖；数据源健康报告要区分「未配置」与「配置了但一直失败」。
+- **人机校验的答案绝不能以文本形式存在于返回体**：SVG 的 `<text>` 节点对脚本完全可读，必须栅格化为 PNG（位图）；回归测试要断言返回体不含 `<text>`/`<svg>` 标签。
+- **合并上游后必须清理误提交的嵌套副本**：`daily_stock_analysis/`、`stock_analysis/v1/` 这类 Initial commit 带入的嵌套项目副本，磁盘上删除后还要 `git rm -r` 从索引移除，否则合并时会作为冲突残留。
+- **Windows 上 `CLAUDE.md` 符号链接是已知平台限制**：`git config core.symlinks=false` 时 git 索引是 `120000` symlink、磁盘是普通文件，`scripts/check_ai_assets.py` 会失败；CI（Linux）正常。不要在 Windows 上试图用 `ln -s` 或 `New-Item -ItemType SymbolicLink` 修复（需要管理员权限），保持磁盘文件内容与 symlink 目标一致即可。
 
 ## 11.1 项目进度文档
 

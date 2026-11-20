@@ -66,6 +66,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [部署指南](DEPLOY.md) | 服务器部署、Docker、systemd、Supervisor 等部署方式 |
+| [项目进度：多用户登录 + Docker 部署 + 安全加固收官 2026-11-20](project-progress-2026-11-20.md) | 上游同步 29 提交、多用户认证、SSRF 加固、用户隔离、5-20 轮探索修复；1131 测试通过、46 条 CHANGELOG；含验证情况、未验证项、风险点与回滚方式 |
 | [多用户登录与 Docker 部署进展](multiuser-docker-progress.md) | 本次改造的范围、验收证据、已知边界与回滚方式 |
 | [项目进度：扩展应用安全加固与隔离收尾 2026-11-19](project-progress-2026-11-19.md) | 第 17-20 轮探索：14 项修复（用户隔离收尾 8、SSRF 三层缺口 2、输入护栏 2、资源/审计 2），1131 测试通过、容器/宿主 md5 DIFF=0、容器内跨用户 E2E 验证；含已知边界与回滚方式 |
 | [stock_analysis/v1 退役记录](stock-analysis-v1-retirement.md) | 旧独立工具的功能去向对照表，以及为退役补齐的 Finnhub 与股票搜索 |
