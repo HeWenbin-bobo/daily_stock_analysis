@@ -8,6 +8,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [安全] 用户隔离的写/删/触发端点收尾：上一轮只改了读侧，这批端点仍按 id 直读、无归属校验——`POST /hot-analysis/compare`（已知他人 run_id 即可读其完整分析）、`DELETE /hot-analysis/history/{run_id}`（可删他人历史）、`POST /hot-analysis/scheduled-tasks/{id}/run` 与 `POST /cron/trigger/{job_id}`（可触发他人任务、消耗对方 LLM 额度）、`DELETE /hot-analysis/scheduled-tasks/{id}`（可删他人任务）。现全部按会话归属收窄，无会话的本地模式行为不变；`get_analysis_run`/`delete_analysis_run`/`get_scheduled_task`/`delete_scheduled_task` 增加可选 `user_id`（`None`=内部不收窄）。
+- [修复] 分析历史写入丢归属：`save_analysis_run` 的两个调用点（同步 `/hot-analysis/run`、异步 watcher）都不传 `user_id`，登录用户跑的分析落进 `''` 共享桶、本人历史查不到。现同步路径传会话身份，异步路径随 watcher 携带。
+- [修复] 模拟下单非数值输入返回 500：`quantity=[100]`/`price="abc"` 时数值比较抛 TypeError，端点只捕获 ValueError 导致 500。新增统一数值归一（list/dict/NaN/inf/不可解析 → 400；quantity 必须为整数股数；数字字符串接受），与组合持仓的 `_coerce_float` 护栏对齐。
+- [安全] 告警规则/触发/通知日志列表对 `''` 桶用户漏收窄：`list_rules`/`list_triggers`/`list_logs` 用 `if user_id:` 判断，`""` 被当 falsy 跳过 WHERE，本地模式/'' 遗留桶用户读到全表。改 `if user_id is not None:`（None=内部/超管全表，`""`='' 桶，其余=该用户）。
+- [安全] SSRF 私网判定漏 CGNAT 段：`_is_private_ip` 只靠 `ipaddress.is_private` 等，Python 不含 `100.64.0.0/10`（运营商/云内网常用），webhook/SMTP 可打到该段。补 `or not addr.is_global`（精确捕获 CGNAT/保留/文档前缀，公网不受影响）。
+- [修复] hyperopt `epochs` 非数值输入返回 500：端点先 `int(payload.get(...))`，list/字符串抛 TypeError。现端点统一转 400，且校验前移到 strategy 查询之前（参数校验先于资源查询，合法 epochs+缺策略仍 404）。
+- [安全] LLM 驱动端点补限流：`POST /backtest/strategies/{id}/compile`（LLM 编译）与 `POST /settings/llm/test`（真实 LLM 请求）此前无速率限制，本人账号（或被盗的超管会话）可无限刷 token 费用。现分别限 5 次/分钟、10 次/分钟。
+- [改进] list 函数统一 `''` 桶语义：audit.list_recent / notifier.list_channels / paper.list_accounts / cron.list_user_jobs / hyperopt.list_runs / llm.get_usage_summary 此前用 `if user_id:` 判断，`""` 被当 falsy 跳过 WHERE。统一改 `if user_id is not None:`，与 alerts/notifications 三处对齐——None=内部/超管全表，`""`='' 遗留桶，其余=该用户。行为等价（这些路径的调用方本就不传 `""`），消除反模式防未来误用。
+- [安全] LLM `base_url` SSRF 严重缺口：`/settings/llm/test` 与 `/settings/llm/models` 的 `_reject_ssrf_host` 只对 **IP 字面量**查 3 个硬编码网段——域名直接放行（`169.254.169.254.nip.io` 这类域名解析到内网完全绕过），且 `10.0.0.5`/`192.168.1.1`/`127.0.0.1` 等内网 IP 字面量也不在网段内同样放行。这意味着超管可把 LLM 请求指向任意内网服务并读回响应（含云元数据凭据）。现改为：拦云元数据（含 AWS `fd00:ec2::/64`）/CGNAT/链路本地/保留/组播段，**域名做 DNS 解析、任一结果命中即拒**；但**故意放行 RFC1918 私网/回环/ULA**——cc-switch 本地代理（`127.0.0.1:15721`）与自建 Ollama/vLLM 是文档支持的功能，一刀切会打断合法部署。
+- [安全] 转账归属校验 fail-open：`POST /paper/transfer` 用 `server_uid or payload.user_id` + `if effective_uid:` 跳过——认证模式下 `request.state.user_id` 是旧 X-User-Id 字段（前端不发）为 None，回落到可伪造的 `payload.user_id`；两者都空时直接跳过校验，知道 account_id 即可搬空他人账户。现改用 `_check_resource_owner`（有会话只认会话身份，无会话本地模式才回落 payload）。
+- [安全] 两个读端点横向越权：`POST /portfolio/rebalance` 的 `user_id` 裸读 query（`?user_id=bob` 即可读 bob 全部持仓与市值），`GET /llm/usage` 连 request 参数都没有（`?user_id=bob` 即可看 bob 的 token 消耗与费用 CNY）。均补 `_read_scope_user_id`：有会话只认会话身份，查他人 403（超管除外）。
+- [安全] 分析任务的 status/cancel/stream 无归属校验：主项目 `_tasks` 不存 user_id，task_id 虽随机（48bit）但可能经日志/SSE 泄漏——知道 task_id 即可读他人完整分析结果（含 LLM 私有内容）或取消他人任务。现 v2 侧在 run-async 时记 `task_id → owner`（带 TTL/容量上限防内存膨胀），三个端点按会话收窄，未追踪的本地模式/老任务放行保持兼容；不匹配返回 404 不泄露存在性。
+- [修复] 应用关闭不清理后台落库任务：lifespan 此前只 `cron_mod.shutdown()`，run-async 的落库 watcher（`_BACKGROUND_TASKS` 里的 asyncio task）在进程退出时被静默丢弃，进行中的分析结果不落库。现 shutdown 时统一 cancel。
+- [修复] 深度研究的审计身份可伪造：`POST /deep-research` 的审计记录用可伪造的 `payload.user_id`，alice 跑的研究可记到 bob 名下，审计日志失去追责意义。改用会话身份（`_actor_of`，会话优先、无会话本地模式回落 payload）。
+- [安全] 审计日志横向越权：`/audit/recent` 与 `/audit/stats` 此前对所有登录用户返回全表（含其他用户的操作轨迹、IP、user_id）。现普通用户只看自己的，超管保留全局视图。
+- [修复] 复盘详情/删除端点漏了日期校验：`abc` / `9999-99-99` 曾返回 404「复盘不存在」，把「格式错误」与「那天没数据」混成一种响应。现 `_safe_review_date` 同时校验形状与真实日期，非法 → 400，合法但无数据 → 404。
+- [修复] 用户定时任务在上一轮隔离改造后完全失效：`get_scheduled_tasks()` 改为按用户过滤后，调度器注册仍不传参、只读到历史遗留桶，真实用户的任务从不注册也从不执行（实测 `Registered 0 user scheduled tasks`）。现 `user_id=None` 表示全部用户，仅供调度器使用。
+- [修复] 合成行情被当作真实报价：数据源全挂时 `/market-data` 返回的 mock 价格（如「茅台 22.47 元」）没有任何标记，前端按真实行情渲染。现在透传 `is_mock` + `mock_reason`，每项也带 `degrade_reason`；同时补齐 quote 路径的失败原因收集与成功后的清空（此前只有 K 线路径做了）。
+- [修复] ETF 轮动页历史加载失败时静默显示「暂无历史报告」，用户无法区分「从没跑过」与「加载失败」；现单独提示错误。
+- [安全] 历史库整体缺失用户隔离：`watchlist`/`analysis_runs`/`analysis_templates`/`scheduled_tasks` 四张表都没有 `user_id`，任何登录用户能看到所有人的自选股、分析报告、模板与定时任务（实测三账号看到完全相同的数据）。现全部按会话归属隔离，旧数据归入 `''` 历史遗留桶（不丢、不错算给真实用户）。
+- [修复] `/hot-analysis/market-data` 慢请求：原直接调主项目串行无缓存实现，单只票 18~22s，前端 30s 超时余量不足导致自选股行情恒显示 `-`。改用带缓存的批量取数：首次 ≤8s，缓存命中 0.6~0.8s。
+- [改进] 数据源降级原因改为上下文隔离（`contextvars`）：此前是进程级单值，并发请求会互相覆盖 —— A 失败记录的原因可能被 B 的成功清空，`/data/health` 的 `last_error` 也会被任意请求改写。
+- [新功能] 新增超管接口 `POST /api/v2/admin/orphans/cleanup`：清理已删账号遗留的业务数据。认证库与业务库分离、无法级联删除，故做成可预演（`dry_run` 默认 true）、可重入的显式操作；默认只清会继续生效的表（告警/定时任务/模拟盘/策略/分享），审计与用量默认保留。
+- [改进] 放弃线程（abandoned）补诊断：新增 `abandoned_summary()` 按 label 聚合，`/data/health` 增加 `abandoned_by_label`。上限 32 保持不变（它防的是 fd 被打穿），只是到顶时能看出是哪条链路在拖。
+- [修复] 行情降级到 baostock 时股票名变成了代码：baostock 不提供名称，旧实现把 `code` 填进 `name`，导致同一只票在 `/data/quote` 显示「600519」而 `/market-data` 显示「贵州茅台」。现按需调用名称解析器，查不到就留空，不再用代码冒充名称。
+- [修复] 用户定时任务 API 此前对登录用户恒 401：端点读旧的 `X-User-Id`（前端从不发送），现统一走会话身份；同时补每用户 20 个任务的硬上限（白名单里都是重负载全局任务，原先只限创建速度、不限总量）。
+- [安全] 邮件通道的 SMTP host 校验改用统一的地址判定：原硬编码前缀表漏掉 `127.0.0.2` / `127.1` / `[fd00::1]` / `fe80::1`，且 target 用 `split(":")` 切分会把 IPv6 地址切碎（合法的 `[fd00::1]:25:u:p:to` 恒被判格式错误）。现在注册与发送两侧都校验，并支持方括号 IPv6。
+- [安全] webhook SSRF 校验补两处缺口：DNS 解析结果「任一为私网即拒绝」（原为「全部私网才拒绝」，混合记录可绕过），并同时覆盖 IPv6；发送阶段改为连接校验时解析出的固定 IP（SNI/证书仍用原域名），堵住 DNS rebinding —— 通知渠道任何登录用户都能创建，此前普通用户可借 rebinding 探测内网。
+- [修复] 扩展应用限流不认主应用的 `TRUST_X_FORWARDED_FOR`：它只读 `TRUST_PROXY`，用户照 `.env.example` 配好后仍把全站当成代理自身 IP，一个限流桶被所有人共用。现在两个变量都认。
+- [修复] 监控中心补通知渠道管理（创建/删除）：后端 `/notifications/channels` 此前只有 API，UI 里无处可达；告警触发后没有渠道就发不出去。
+- [修复] `/hot-analysis/market-data` 补单代码长度上限：只限了「数量 ≤50」，50 个几千字符的"代码"同样能把巨量输入拼进上游请求。
+- [新功能] 扩展应用新增「🩺 监控」页签：把后端已实现但前端从未接线的能力集中到一个入口 —— 告警规则增删启停、触发记录、审计日志、LLM 用量、社区热榜。此前这些接口只能靠 curl 使用，UI 里一个都进不去。
+- [修复] 四个删除入口在 UI 里恒 403：告警规则、通知渠道、回测策略、模拟盘账户的 DELETE 都拿 query 里的 `user_id`（前端不传、也不该传）与资源归属比对，空串必然不相等，导致本人的资源也被判成他人的。改为会话身份优先，显式传他人 id 仍 403。
+- [修复] 社区热榜把合成名称当真实股票名展示：行情降级成 mock 时 `name` 是 `模拟{code}`，热榜直接透传，页面上出现「模拟300530」。现在不返回假名，并给该行标 `is_mock`，前端显示「（行情降级，名称不可用）」。
+- [修复] 技术端点三个入口的 `code` 补长度上限：`/technical/indicators`、`/technical/peak-trough`、`/technical/llm-insight` 此前接受任意长度字符串并拼进上游 URL（与已修的 `/data/kline`、`/data/quote` 同类，但漏在别的文件里）。
+- [修复] 扩展数据源降级不再静默：记录并暴露最近一次全源失败原因（`/data/health` 的 `last_error`、`abandoned_calls`），技术页横幅显示真实原因而非笼统的"沙箱环境"。
+- [修复] 大盘复盘在无盘面宽度数据时不再输出"弱势｜30.0/100"这类假结论：改为 `available=false`、`score=null`、「数据不足」，summary、Markdown 与前端一致；`status` 改以宽度可用为准。
+- [修复] `POST /hot-analysis/run` 空 body 不再触发完整四榜与多轮 LLM，缺少分析参数直接 400。
+- [修复] `GET /deep-research/{code}/report` 补限流，与 POST 共用 3 次/分钟预算（此前可无限调用 300s 级 LLM 任务）。
+- [修复] 未配置的可选数据源（如无 `FINNHUB_API_KEY`）不再被计入失败，避免健康面板把"未启用"显示成"持续故障"。
+- [改进] 对比分析页在无可对比记录时给出空态引导。
+- [修复] 历史大盘复盘中的假结论在读取时归一化：修复前落库的 degraded 记录（盘面宽度为 0 却显示"弱势｜30.0/100"）不再原样展示；不改库、不迁移，健康记录保持不变。
+- [安全] 上游异常不再原样进入日志与 HTTP 响应：新增异常分类（timeout/http_401/connection/ceiling…）与凭据参数脱敏（`token`/`api_key`/`secret` 等），修复 Finnhub 等把 API key 放在 query 时经异常文本泄漏的风险；端点错误摘要统一走 `safe_error_text()`。
+- [新功能] 扩展应用接入 Finnhub 美股日 K（`FINNHUB_API_KEY`，未配置时自动跳过）：美股取不到数据时返回空而非合成 mock，A 股/港股链路不变。同时补 `GET /api/v2/technical/search` 股票搜索（代码前缀/中文名/拼音），技术页输入框改为可搜索联想。
+- [chore] 移除仓库内遗留的 `daily_stock_analysis/` 早期快照副本（872MB，与本项目根目录重复且无引用）。
+- [安全] 登录人机校验改为位图：此前答案是 SVG 的 `<text>` 节点，脚本用一条正则即可 100% 提取（实测主应用与扩展应用均可），人机校验形同虚设。现改为 PNG 栅格渲染（Pillow，已显式写入 `requirements.txt`），并补回归测试断言返回体不含字形文本。
+- [修复] 自选股接口校验 `code` 格式与长度：此前只校验"非空且是字符串"，实测可存入 190 个字符的 `xxxx...` 与 `'; DROP TABLE x; --`，随后原样渲染进表格并继续流向行情请求。同时限制 `name`（40）与 `notes`（200）长度。
+- [修复] `/api/v2/data/kline` 与 `/api/v2/data/quote` 的 `code` 补长度上限（32 字符）：此前任意长度字符串会一路拼进上游 URL。
+- [修复] `/api/v2/data/kline` 返回合成 K 线时补 `mock_reason`：此前只给 `is_mock`，前端横幅只能显示"展示的是合成数据"，无法回答"为什么"。
+- [修复] 数据源健康报告补 `configured` 字段并按 fallback 链铺齐所有源：此前健康表只存调用计数，「未配置」（如无 `FINNHUB_API_KEY`）与「配置了但一直失败」在面板上完全无法区分。
+- [修复] 技术分析页切换标的后不再残留上一只股票的数据：此前输入不存在的代码（如 `ZZZZZZ`）时请求不到数据也不报错，页面仍显示前一只股票的价格与波峰波谷；现清空旧结果并提示"无 K 线数据"，同时支持回车直接分析、空输入给出提示。
+- [修复] 数据源全链返回空时的降级原因不再退化成「no adapter available」：适配器对未知代码会静默返回空列表（不抛异常），此前 failures 为空导致原因不可诊断，现在每个源记一条 `empty`，可区分「源挂了」与「这个代码没数据」。
+- [修复] 子进程调用固定 UTF-8 解码：`text=True` 在中文 Windows 上按 GBK 解码 UTF-8 输出（vite build、git ls-files），读取线程抛 `UnicodeDecodeError` 导致 `stderr` 为空、真实构建错误不可见。
+- [改进] 扩展参数优化返回并展示实际轮次与早停状态（早停是设计行为），避免用户把「请求 30 轮、实跑 28 轮」误认为丢数据。
+- [修复] 扩展组合资金流水与交易补数值上限护栏（金额/数量≤1e12、价格与费用≤1e9），与主项目 P0 schema 一致，防止天文数字污染持仓统计。
+- [新功能] 扩展组合页新增「入金/出金」入口（`POST /api/v2/portfolio-p0/cash-ledger`），修复只有买入、没有入金导致现金必然为负且无法补正的问题；持仓表格改为按账户展平渲染，负现金时给出明确提示。
+- [修复] 扩展写接口按登录会话限定归属：通知渠道、异动规则、模拟盘账户与下单、组合持仓、社区分享、组合交易与资金流水只能写入当前用户（超管可代写），伪造他人 `user_id` 返回 403。
+- [修复] 扩展读接口按登录会话限定数据范围：策略列表/详情、回测结果、参数优化记录、模拟盘账户、组合持仓与快照、异动规则与触发、通知渠道与日志不再向普通用户返回他人数据；显式索取他人 `user_id` 返回 403，超级管理员可跨用户查看。
+- [修复] 扩展策略 DSL 支持收盘价与均线、均线与均线的比较和交叉；Hyperopt 优化比较周期时不再误改固定价格阈值。
+- [修复] 扩展策略创建、回测、参数优化和应用结果绑定真实登录会话；Hyperopt 不再使用 `api_test_user` 占位身份，伪造他人用户 ID 返回 403。
+- [修复] 扩展启动通过 `V4_MAIN_DATABASE_PATH` 在主项目模块导入前固定独立业务库，避免根 `.env` 的 `DATABASE_PATH` 将组合接口重新指向只读共享认证卷。
+- [修复] 扩展工作台会话失效或用户被删除后，业务请求收到 401 会跳回登录页，不再停留在可误导操作的工作台界面。
+- [修复] 小视口下主应用侧边栏按可用高度分配并允许导航滚动，避免设置入口被底部账号区裁切而无法点击。
+- [修复] 扩展工作台的全局模型配置及连接测试仅限超级管理员，缺少已认证身份时默认拒绝；显式关闭普通业务认证也不能用自填 `X-User-Id` 绕过该边界。普通用户账号页可查看身份并修改密码，不再进入无权限的全局设置。
+- [修复] 扩展端用户停用、重置密码和删除操作按真实用户 ID 与方法转发，修复动态路径被字面量 `{path}` 替代导致删除返回 204 但账号仍可登录。
+- [修复] 扩展工作台分离只读共享认证目录与自身可写业务数据库，修复 Docker 中组合账户列表与快照因数据库只读而返回 500；账户会话仍由主应用统一管理。
 - [改进] 主应用与扩展工作台增加可见的账号菜单：头像、用户名和角色常驻，支持个人设置、修改密码与确认退出；普通用户和超管使用一致的账号操作入口。
 - [新功能] 增加多用户账号体系：唯一不可删除/禁用/降级的超级管理员，管理员创建普通用户，默认无公开注册；登录及创建用户需要一次性人机校验。独立可撤销会话绑定真实用户，禁用/重置/删除账号立即使旧会话失效，主应用与扩展端共享身份和权限。
 - [修复] 深度研究超时响应不再向客户端透传上游原始错误；服务端仅记录脱敏且限长的阶段诊断，保留已知 token 用量。

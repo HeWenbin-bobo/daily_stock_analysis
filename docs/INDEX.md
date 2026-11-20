@@ -66,6 +66,11 @@
 | 文档 | 内容 |
 | --- | --- |
 | [部署指南](DEPLOY.md) | 服务器部署、Docker、systemd、Supervisor 等部署方式 |
+| [多用户登录与 Docker 部署进展](multiuser-docker-progress.md) | 本次改造的范围、验收证据、已知边界与回滚方式 |
+| [项目进度：扩展应用安全加固与隔离收尾 2026-11-19](project-progress-2026-11-19.md) | 第 17-20 轮探索：14 项修复（用户隔离收尾 8、SSRF 三层缺口 2、输入护栏 2、资源/审计 2），1131 测试通过、容器/宿主 md5 DIFF=0、容器内跨用户 E2E 验证；含已知边界与回滚方式 |
+| [stock_analysis/v1 退役记录](stock-analysis-v1-retirement.md) | 旧独立工具的功能去向对照表，以及为退役补齐的 Finnhub 与股票搜索 |
+| [探索模式第 5 轮修复记录](exploration-round5-extended.md) | 降级不可诊断、无数据假结论、空 body 触发重活等缺陷的修复与验证 |
+| [探索模式第 6 轮交付验收](exploration-round6-delivery.md) | 人机校验可绕过、健康面板配置态、自选股校验、UI 残留旧数据等缺陷；第 7-8 轮补「监控中心」页签（告警/渠道/审计/用量/热榜）并修四个删除入口恒 403、mock 名称泄漏、限流不认 `TRUST_X_FORWARDED_FOR`；第 9-16 轮修验证码 PNG 化、webhook/SMTP SSRF、历史库四表用户隔离、market-data 批量缓存、审计越权、日期校验；第 17 轮收尾写/删/触发端点归属校验（compare/history/scheduled-tasks/cron-trigger + save_analysis_run 写入丢归属）+ LLM 端点限流；第 18 轮统一 '' 桶语义、修 LLM base_url SSRF 严重缺口（含粒度精修放行本地代理）、转账归属 fail-open、rebalance/llm_usage 横向越权读；第 19 轮补分析任务 status/cancel/stream 归属校验（task_id→owner 映射 + TTL/容量上限）；第 20 轮修应用关闭不清理后台落库任务、deep-research 审计身份可伪造；含 Docker 重建容器的坑、一次修复引入的安全回归、以及 docker cp 逐文件部署的漂移教训 |
 | [云端 WebUI 部署](deploy-webui-cloud.md) | 云服务器访问 WebUI 的部署说明 |
 | [Zeabur 部署](docker/zeabur-deployment.md) | Zeabur 平台部署说明 |
 | [桌面端打包说明](desktop-package.md) | Electron 桌面端和 Web 构建产物打包说明 |

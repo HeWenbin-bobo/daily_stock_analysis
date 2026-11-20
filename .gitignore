@@ -97,6 +97,9 @@ docs/specs/
 # 带中间斜杠的模式若不加 **/ 会被 git 锚定到仓库根。
 **/.omc/state/
 **/.omc/sessions/
+# OMC 写 project-memory.json 时的原子替换临时文件（.tmp.<uuid>），属于工具产物
+**/.omc/*.tmp.*
+**/.omc/.project-memory.json.tmp.*
 **/node_modules/
 .playwright-mcp/
 e2e_*.png
