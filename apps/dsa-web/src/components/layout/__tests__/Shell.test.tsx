@@ -9,6 +9,7 @@ const mockLogout = vi.fn().mockResolvedValue(undefined);
 vi.mock('../../../contexts/AuthContext', () => ({
   useAuth: () => ({
     authEnabled: true,
+    currentUser: { id: 'admin-id', username: 'admin', role: 'superadmin' },
     logout: mockLogout,
   }),
 }));
@@ -120,7 +121,8 @@ describe('Shell', () => {
       </MemoryRouter>
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '退出' }));
+    fireEvent.click(screen.getByRole('button', { name: '当前账号：admin，超级管理员' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '退出登录' }));
 
     expect(await screen.findByRole('heading', { name: '退出登录' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认退出' }));

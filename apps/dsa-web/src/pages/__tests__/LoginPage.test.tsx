@@ -28,7 +28,7 @@ describe('LoginPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     document.documentElement.className = 'light';
-    getCaptcha.mockResolvedValue({ id: 'captcha-id', image: 'data:image/svg+xml;base64,dGVzdA==', expiresIn: 300 });
+    getCaptcha.mockResolvedValue({ id: 'captcha-id', image: 'data:image/png;base64,dGVzdA==', expiresIn: 300 });
     useSearchParamsMock.mockReturnValue([new URLSearchParams('redirect=%2Fsettings')]);
   });
 

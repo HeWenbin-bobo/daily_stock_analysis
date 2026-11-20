@@ -62,7 +62,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
   const itemLabelClass = cn('truncate', isRail ? 'text-center' : '');
 
   return (
-    <div className={cn('flex min-h-0 w-full flex-col', isRail ? '' : 'h-full')}>
+    <div className={cn('flex min-h-0 w-full flex-1 flex-col', isRail ? '' : 'h-full')}>
       <div
         className={cn(
           'flex shrink-0 items-center',

@@ -25,7 +25,7 @@ describe('UserManagementCard', () => {
     vi.clearAllMocks();
     vi.mocked(useAuth).mockReturnValue(authState(admin) as unknown as ReturnType<typeof useAuth>);
     api.listUsers.mockResolvedValue([admin, alice]);
-    api.getCaptcha.mockResolvedValue({ id: 'challenge-1', image: 'data:image/svg+xml;base64,dGVzdA==', expiresIn: 300 });
+    api.getCaptcha.mockResolvedValue({ id: 'challenge-1', image: 'data:image/png;base64,dGVzdA==', expiresIn: 300 });
     api.createUser.mockResolvedValue(alice);
   });
 

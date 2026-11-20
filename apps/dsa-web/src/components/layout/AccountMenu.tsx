@@ -3,11 +3,13 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, KeyRound, LogOut, ShieldCheck, UserRound } from 'lucide-react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
+import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
 /** Account actions stay in the same visible place as Linear/GitHub user menus. */
 export const AccountMenu: React.FC<{ collapsed?: boolean; onNavigate?: () => void }> = ({ collapsed = false, onNavigate }) => {
   const { currentUser, logout } = useAuth();
+  const { t } = useUiLanguage();
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -96,9 +98,9 @@ export const AccountMenu: React.FC<{ collapsed?: boolean; onNavigate?: () => voi
       <ConfirmDialog
         isOpen={confirmLogout}
         title="退出登录"
-        message={/^\/settings\/?$/.test(location.pathname)
-          ? '退出会丢弃本页未保存的设置，请先保存需要保留的修改。确认退出当前账号吗？'
-          : `确认退出 ${currentUser.username} 吗？退出后需要重新输入账号、密码和验证码。`}
+        message={t(/^\/settings\/?$/.test(location.pathname)
+          ? 'layout.logoutSettingsMessage'
+          : 'layout.logoutMessage')}
         confirmText="确认退出"
         cancelText="取消"
         isDanger

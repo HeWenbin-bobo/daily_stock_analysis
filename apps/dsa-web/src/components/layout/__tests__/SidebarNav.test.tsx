@@ -3,6 +3,12 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { SidebarNav } from '../SidebarNav';
 
+const accountTrigger = () => screen.getByRole('button', { name: '当前账号：admin，超级管理员' });
+const openLogout = () => {
+  fireEvent.click(accountTrigger());
+  fireEvent.click(screen.getByRole('menuitem', { name: '退出登录' }));
+};
+
 const mockLogout = vi.fn().mockResolvedValue(undefined);
 const mockThemeToggle = vi.fn(({ collapsed }: { collapsed?: boolean }) => (
   <button type="button">{collapsed ? '切换主题(折叠)' : '切换主题'}</button>
@@ -13,6 +19,7 @@ const completionBadgeState = { value: true };
 vi.mock('../../../contexts/AuthContext', () => ({
   useAuth: () => ({
     authEnabled: true,
+    currentUser: { id: 'admin-id', username: 'admin', role: 'superadmin' },
     logout: mockLogout,
   }),
 }));
@@ -110,8 +117,9 @@ describe('SidebarNav', () => {
     render(<MemoryRouter><SidebarNav variant="rail" /></MemoryRouter>);
 
     const nav = screen.getByRole('navigation', { name: '主导航' });
+    expect(nav.parentElement).toHaveClass('flex-1');
     expect(nav).toHaveClass('min-h-0', 'overflow-y-auto');
-    expect(nav).not.toContainElement(screen.getByRole('button', { name: '退出' }));
+    expect(nav).not.toContainElement(accountTrigger());
     expect(nav).not.toContainElement(screen.getByRole('button', { name: '切换主题' }));
     expect(screen.getByRole('link', { name: '设置' })).toHaveClass('shrink-0');
   });
@@ -120,12 +128,12 @@ describe('SidebarNav', () => {
     'explicitly confirms settings draft loss before logout at %s', async (path) => {
       mockLogout.mockClear();
       render(<MemoryRouter initialEntries={[path]}><SidebarNav /></MemoryRouter>);
-      fireEvent.click(screen.getByRole('button', { name: '退出' }));
+      openLogout();
       expect(await screen.findByText(/退出会丢弃本页未保存的设置/)).toBeInTheDocument();
       expect(screen.getByText(/已发出的保存请求不会因退出而撤销/)).toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: '取消' }));
       expect(mockLogout).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole('button', { name: '退出' }));
+      openLogout();
       fireEvent.click(screen.getByRole('button', { name: '确认退出' }));
       expect(mockLogout).toHaveBeenCalledTimes(1);
     },
@@ -138,7 +146,7 @@ describe('SidebarNav', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '退出' }));
+    openLogout();
 
     expect(await screen.findByRole('heading', { name: '退出登录' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认退出' }));
