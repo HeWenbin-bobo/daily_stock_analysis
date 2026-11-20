@@ -59,6 +59,7 @@ export const ChangePasswordCard: React.FC = () => {
   };
 
   return (
+    <div id="change-password">
     <SettingsSectionCard
       title={t('settings.changePasswordTitle')}
       description={t('settings.changePasswordDescription')}
@@ -126,5 +127,6 @@ export const ChangePasswordCard: React.FC = () => {
         </Button>
       </form>
     </SettingsSectionCard>
+    </div>
   );
 };

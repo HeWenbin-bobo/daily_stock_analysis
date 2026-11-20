@@ -9,7 +9,8 @@ API v1 路由聚合
 2. 统一添加 /api/v1 前缀
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from api.deps import require_superadmin
 
 from api.v1.endpoints import (
     agent,
@@ -72,7 +73,8 @@ router.include_router(
 router.include_router(
     system_config.router,
     prefix="/system",
-    tags=["SystemConfig"]
+    tags=["SystemConfig"],
+    dependencies=[Depends(require_superadmin)],
 )
 
 router.include_router(

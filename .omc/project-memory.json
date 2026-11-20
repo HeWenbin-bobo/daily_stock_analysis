@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
-  "lastScanned": 1792608062930,
+  "lastScanned": 1794324294426,
   "projectRoot": "F:\\daily_stock_analysis",
   "techStack": {
     "languages": [
@@ -60,7 +60,7 @@
       "path": "api",
       "purpose": "API routes",
       "fileCount": 3,
-      "lastAccessed": 1792608062689,
+      "lastAccessed": 1794324294286,
       "keyFiles": [
         "app.py",
         "deps.py",
@@ -71,14 +71,14 @@
       "path": "apps",
       "purpose": null,
       "fileCount": 0,
-      "lastAccessed": 1792608062689,
+      "lastAccessed": 1794324294287,
       "keyFiles": []
     },
     "bot": {
       "path": "bot",
       "purpose": null,
       "fileCount": 4,
-      "lastAccessed": 1792608062709,
+      "lastAccessed": 1794324294313,
       "keyFiles": [
         "dispatcher.py",
         "handler.py",
@@ -90,7 +90,7 @@
       "path": "daily_stock_analysis",
       "purpose": null,
       "fileCount": 20,
-      "lastAccessed": 1792608062711,
+      "lastAccessed": 1794324294315,
       "keyFiles": [
         "AGENTS.md",
         "CLAUDE.md",
@@ -103,7 +103,7 @@
       "path": "data",
       "purpose": "Data files",
       "fileCount": 9,
-      "lastAccessed": 1792608062713,
+      "lastAccessed": 1794324294316,
       "keyFiles": [
         "history.db",
         "stock_analysis.db",
@@ -116,7 +116,7 @@
       "path": "data_provider",
       "purpose": null,
       "fileCount": 23,
-      "lastAccessed": 1792608062713,
+      "lastAccessed": 1794324294316,
       "keyFiles": [
         "adaptive_throttle.py",
         "akshare_fetcher.py",
@@ -129,7 +129,7 @@
       "path": "docker",
       "purpose": null,
       "fileCount": 4,
-      "lastAccessed": 1792608062713,
+      "lastAccessed": 1794324294317,
       "keyFiles": [
         "docker-compose.yml",
         "Dockerfile",
@@ -141,7 +141,7 @@
       "path": "docs",
       "purpose": "Documentation",
       "fileCount": 52,
-      "lastAccessed": 1792608062714,
+      "lastAccessed": 1794324294317,
       "keyFiles": [
         "agent-stream-events.md",
         "agent-trajectory-eval.md",
@@ -154,14 +154,14 @@
       "path": "evals",
       "purpose": null,
       "fileCount": 0,
-      "lastAccessed": 1792608062714,
+      "lastAccessed": 1794324294317,
       "keyFiles": []
     },
     "logs": {
       "path": "logs",
       "purpose": null,
       "fileCount": 122,
-      "lastAccessed": 1792608062784,
+      "lastAccessed": 1794324294318,
       "keyFiles": [
         "api_server_20260703.log",
         "api_server_20260705.log",
@@ -174,14 +174,14 @@
       "path": "longbridge_tokens",
       "purpose": null,
       "fileCount": 0,
-      "lastAccessed": 1792608062785,
+      "lastAccessed": 1794324294318,
       "keyFiles": []
     },
     "reports": {
       "path": "reports",
       "purpose": null,
       "fileCount": 30,
-      "lastAccessed": 1792608062785,
+      "lastAccessed": 1794324294318,
       "keyFiles": [
         "etf_rotation_20261013.md",
         "etf_rotation_20261016.md",
@@ -194,7 +194,7 @@
       "path": "scripts",
       "purpose": "Build/utility scripts",
       "fileCount": 25,
-      "lastAccessed": 1792608062785,
+      "lastAccessed": 1794324294319,
       "keyFiles": [
         "build-all-macos.sh",
         "build-all.ps1",
@@ -207,7 +207,7 @@
       "path": "src",
       "purpose": "Source code",
       "fileCount": 30,
-      "lastAccessed": 1792608062786,
+      "lastAccessed": 1794324294319,
       "keyFiles": [
         "analysis_context_pack_overview.py",
         "analysis_context_pack_prompt.py",
@@ -220,7 +220,7 @@
       "path": "static",
       "purpose": "Static files",
       "fileCount": 4,
-      "lastAccessed": 1792608062786,
+      "lastAccessed": 1794324294320,
       "keyFiles": [
         "build-info.json",
         "index.html",
@@ -232,14 +232,14 @@
       "path": "stock_analysis",
       "purpose": null,
       "fileCount": 0,
-      "lastAccessed": 1792608062787,
+      "lastAccessed": 1794324294320,
       "keyFiles": []
     },
     "strategies": {
       "path": "strategies",
       "purpose": null,
       "fileCount": 16,
-      "lastAccessed": 1792608062787,
+      "lastAccessed": 1794324294320,
       "keyFiles": [
         "bottom_volume.yaml",
         "box_oscillation.yaml",
@@ -252,7 +252,7 @@
       "path": "templates",
       "purpose": null,
       "fileCount": 4,
-      "lastAccessed": 1792608062787,
+      "lastAccessed": 1794324294321,
       "keyFiles": [
         "report_brief.j2",
         "report_markdown.j2",
@@ -264,7 +264,7 @@
       "path": "tests",
       "purpose": "Test files",
       "fileCount": 302,
-      "lastAccessed": 1792608062788,
+      "lastAccessed": 1794324294322,
       "keyFiles": [
         "conftest.py",
         "litellm_stub.py",
@@ -277,7 +277,7 @@
       "path": "update_version",
       "purpose": null,
       "fileCount": 6,
-      "lastAccessed": 1792608062788,
+      "lastAccessed": 1794324294325,
       "keyFiles": [
         "docker-compose.yml",
         "Dockerfile",
@@ -290,7 +290,7 @@
       "path": "__pycache__",
       "purpose": null,
       "fileCount": 3,
-      "lastAccessed": 1792608062789,
+      "lastAccessed": 1794324294326,
       "keyFiles": [
         "main.cpython-312.pyc",
         "server.cpython-312.pyc",
@@ -301,7 +301,7 @@
       "path": "docs\\assets",
       "purpose": "Static assets",
       "fileCount": 20,
-      "lastAccessed": 1792608062791,
+      "lastAccessed": 1794324294329,
       "keyFiles": [
         "2026-01-10_155341_daily_analysis.gif",
         "alert-center-p5-web.png",
@@ -312,14 +312,14 @@
       "path": "src\\assets",
       "purpose": "Static assets",
       "fileCount": 0,
-      "lastAccessed": 1792608062792,
+      "lastAccessed": 1794324294331,
       "keyFiles": []
     },
     "static\\assets": {
       "path": "static\\assets",
       "purpose": "Static assets",
       "fileCount": 45,
-      "lastAccessed": 1792608062927,
+      "lastAccessed": 1794324294331,
       "keyFiles": [
         "AlertsPage-CsI1Jv1W.js",
         "AppPage-G2MMhfID.js",
@@ -330,20 +330,26 @@
       "path": "tests\\fixtures",
       "purpose": "Test fixtures",
       "fileCount": 0,
-      "lastAccessed": 1792608062929,
+      "lastAccessed": 1794324294332,
       "keyFiles": []
     },
     "update_version\\data": {
       "path": "update_version\\data",
       "purpose": "Data files",
       "fileCount": 1,
-      "lastAccessed": 1792608062930,
+      "lastAccessed": 1794324294333,
       "keyFiles": [
         "history.db"
       ]
     }
   },
   "hotPaths": [
+    {
+      "path": "update_version",
+      "accessCount": 35,
+      "lastAccessed": 1794363951467,
+      "type": "directory"
+    },
     {
       "path": "api\\v1\\endpoints\\hot_analysis.py",
       "accessCount": 30,
@@ -357,15 +363,9 @@
       "type": "file"
     },
     {
-      "path": "update_version",
-      "accessCount": 23,
-      "lastAccessed": 1785297183134,
-      "type": "directory"
-    },
-    {
       "path": "main.py",
-      "accessCount": 16,
-      "lastAccessed": 1785228584293,
+      "accessCount": 17,
+      "lastAccessed": 1794364146835,
       "type": "file"
     },
     {
@@ -373,6 +373,12 @@
       "accessCount": 12,
       "lastAccessed": 1784021724710,
       "type": "file"
+    },
+    {
+      "path": "src",
+      "accessCount": 11,
+      "lastAccessed": 1794364183008,
+      "type": "directory"
     },
     {
       "path": "api\\v1\\schemas\\hot_analysis.py",
@@ -397,6 +403,12 @@
       "accessCount": 7,
       "lastAccessed": 1783064784435,
       "type": "directory"
+    },
+    {
+      "path": "AGENTS.md",
+      "accessCount": 7,
+      "lastAccessed": 1794364002917,
+      "type": "file"
     },
     {
       "path": "src\\analyzer.py",
@@ -435,16 +447,10 @@
       "type": "file"
     },
     {
-      "path": "src",
+      "path": ".env.example",
       "accessCount": 5,
-      "lastAccessed": 1785228814373,
+      "lastAccessed": 1794364107094,
       "type": "directory"
-    },
-    {
-      "path": "AGENTS.md",
-      "accessCount": 5,
-      "lastAccessed": 1787324847805,
-      "type": "file"
     },
     {
       "path": "src\\config.py",
@@ -501,6 +507,12 @@
       "type": "file"
     },
     {
+      "path": "CLAUDE.md",
+      "accessCount": 3,
+      "lastAccessed": 1794363968076,
+      "type": "file"
+    },
+    {
       "path": "data_provider\\base.py",
       "accessCount": 2,
       "lastAccessed": 1783064366494,
@@ -516,12 +528,6 @@
       "path": "update_version\\frontend\\index.html",
       "accessCount": 2,
       "lastAccessed": 1783326425464,
-      "type": "file"
-    },
-    {
-      "path": "CLAUDE.md",
-      "accessCount": 2,
-      "lastAccessed": 1785462072557,
       "type": "file"
     },
     {
@@ -565,12 +571,6 @@
       "accessCount": 1,
       "lastAccessed": 1783064391095,
       "type": "file"
-    },
-    {
-      "path": ".env.example",
-      "accessCount": 1,
-      "lastAccessed": 1783064453125,
-      "type": "directory"
     },
     {
       "path": "api\\v1\\endpoints\\stocks.py",

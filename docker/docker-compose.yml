@@ -46,6 +46,7 @@ x-common: &common
 
   environment:
     - TZ=Asia/Shanghai
+    # 认证由应用默认开启；根 .env 可显式设 false 用于受控本地/API 部署。
 
     # Web/API service bind address (must be 0.0.0.0 inside container)
     - WEBUI_HOST=0.0.0.0

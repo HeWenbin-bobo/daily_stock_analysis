@@ -107,9 +107,10 @@ def _allow_env_backup_access(request: Request) -> None:
             message="System config backup is disabled; enable admin authentication first",
         )
 
-    cookie_val = request.cookies.get(COOKIE_NAME)
-    if cookie_val and verify_session(cookie_val):
-        return
+    from api.deps import require_superadmin
+
+    require_superadmin(request)
+    return
 
     raise EnvBackupAccessDenied(
         status_code=401,

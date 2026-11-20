@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Authentication endpoints for Web admin login."""
-
+"""Account, session, CAPTCHA and superadmin user-management endpoints."""
 from __future__ import annotations
 
 import logging
@@ -10,473 +9,258 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from api.deps import get_system_config_service
-from src.auth import (
-    COOKIE_NAME,
-    SESSION_MAX_AGE_HOURS_DEFAULT,
-    change_password,
-    check_rate_limit,
-    clear_rate_limit,
-    create_session,
-    get_client_ip,
-    has_stored_password,
-    is_auth_enabled,
-    is_password_changeable,
-    is_password_set,
-    record_login_failure,
-    refresh_auth_state,
-    rotate_session_secret,
-    set_initial_password,
-    verify_password,
-    verify_stored_password,
-    verify_session,
-)
-from src.config import Config, setup_env
-from src.core.config_manager import ConfigManager
+from src import auth
+from src.services.auth_service import AuthError
+from src.services.captcha_service import CaptchaError
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter()
 
 
 class LoginRequest(BaseModel):
-    """Login request body. For first-time setup use password + password_confirm."""
-
     model_config = {"populate_by_name": True}
-
-    password: str = Field(default="", description="Admin password")
-    password_confirm: str | None = Field(default=None, alias="passwordConfirm", description="Confirm (first-time)")
+    username: str = Field(default="admin", max_length=64)
+    password: str = Field(default="")
+    password_confirm: str | None = Field(default=None, alias="passwordConfirm")
+    captcha_id: str = Field(default="", alias="captchaId")
+    captcha_answer: str = Field(default="", alias="captchaAnswer")
 
 
 class ChangePasswordRequest(BaseModel):
-    """Change password request body."""
-
     model_config = {"populate_by_name": True}
-
     current_password: str = Field(default="", alias="currentPassword")
     new_password: str = Field(default="", alias="newPassword")
     new_password_confirm: str = Field(default="", alias="newPasswordConfirm")
 
 
-class AuthSettingsRequest(BaseModel):
-    """Update auth enablement and initial password settings."""
-
+class CreateUserRequest(BaseModel):
     model_config = {"populate_by_name": True}
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=6, max_length=256)
+    captcha_id: str = Field(default="", alias="captchaId")
+    captcha_answer: str = Field(default="", alias="captchaAnswer")
 
+
+class PasswordResetRequest(BaseModel):
+    password: str = Field(min_length=6, max_length=256)
+
+
+class ActiveRequest(BaseModel):
+    active: bool
+
+
+class AuthSettingsRequest(BaseModel):
+    model_config = {"populate_by_name": True}
     auth_enabled: bool = Field(alias="authEnabled")
-    password: str = Field(default="")
+    password: str = ""
     password_confirm: str | None = Field(default=None, alias="passwordConfirm")
     current_password: str = Field(default="", alias="currentPassword")
 
 
+def _principal(request: Request):
+    return auth.get_current_user(request.cookies.get(auth.COOKIE_NAME, ""))
+
+
+def _require_superadmin(request: Request):
+    principal = _principal(request)
+    if principal is None or principal.role != "superadmin":
+        raise AuthError("仅唯一超级管理员可以管理用户")
+    return principal
+
+
+def _error(message: str, status: int = 400, code: str = "invalid_request"):
+    return JSONResponse(status_code=status, content={"error": code, "message": message})
+
+
 def _cookie_params(request: Request) -> dict:
-    """Build cookie params including Secure based on request."""
-    secure = False
+    secure = request.url.scheme == "https"
     if os.getenv("TRUST_X_FORWARDED_FOR", "false").lower() == "true":
-        proto = request.headers.get("X-Forwarded-Proto", "").lower()
-        secure = proto == "https"
-    else:
-        # Check URL scheme when not behind proxy
-        secure = request.url.scheme == "https"
-
+        secure = request.headers.get("X-Forwarded-Proto", "").lower() == "https"
     try:
-        max_age_hours = int(os.getenv("ADMIN_SESSION_MAX_AGE_HOURS", str(SESSION_MAX_AGE_HOURS_DEFAULT)))
+        hours = int(os.getenv("ADMIN_SESSION_MAX_AGE_HOURS", str(auth.SESSION_MAX_AGE_HOURS_DEFAULT)))
     except ValueError:
-        max_age_hours = SESSION_MAX_AGE_HOURS_DEFAULT
-    max_age = max_age_hours * 3600
-
-    return {
-        "httponly": True,
-        "samesite": "lax",
-        "secure": secure,
-        "path": "/",
-        "max_age": max_age,
-    }
+        hours = auth.SESSION_MAX_AGE_HOURS_DEFAULT
+    return {"httponly": True, "samesite": "lax", "secure": secure, "path": "/", "max_age": hours * 3600}
 
 
-def _apply_auth_enabled(enabled: bool, request: Request | None = None) -> bool:
-    """Persist auth toggle to .env and reload runtime config."""
-    manager_applied = False
-    if request is not None:
-        try:
-            service = get_system_config_service(request)
-            service.apply_simple_updates(
-                updates=[("ADMIN_AUTH_ENABLED", "true" if enabled else "false")],
-                mask_token="******",
-            )
-            manager_applied = True
-        except Exception as exc:
-            logger.warning(
-                "Failed to apply auth toggle via shared SystemConfigService, falling back: %s",
-                exc,
-                exc_info=True,
-            )
-            manager_applied = False
-
-    if not manager_applied:
-        try:
-            manager = ConfigManager()
-            manager.apply_updates(
-                updates=[("ADMIN_AUTH_ENABLED", "true" if enabled else "false")],
-                sensitive_keys=set(),
-                mask_token="******",
-            )
-            manager_applied = True
-        except Exception as exc:
-            logger.error("Failed to apply auth toggle via ConfigManager: %s", exc, exc_info=True)
-            manager_applied = False
-
-    if not manager_applied:
-        return False
-
-    Config.reset_instance()
-    setup_env(override=True)
-    refresh_auth_state()
-    return True
+def _set_cookie(response: Response, token: str, request: Request) -> None:
+    response.set_cookie(auth.COOKIE_NAME, token, **_cookie_params(request))
 
 
-def _password_set_for_response(auth_enabled: bool) -> bool:
-    """Avoid exposing stored-password state when auth is disabled."""
-    return is_password_set() if auth_enabled else False
+@router.get("/captcha")
+async def get_captcha(action: str = "login"):
+    if action not in ("login", "create_user"):
+        return _error("不支持的验证码用途", 400, "invalid_captcha_action")
+    challenge = auth.get_captcha_service().issue(action)
+    return {"id": challenge.id, "image": challenge.image, "expiresIn": challenge.expires_in}
 
 
-def _set_session_cookie(response: Response, session_value: str, request: Request) -> None:
-    """Attach the admin session cookie to a response."""
-    params = _cookie_params(request)
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=session_value,
-        httponly=params["httponly"],
-        samesite=params["samesite"],
-        secure=params["secure"],
-        path=params["path"],
-        max_age=params["max_age"],
-    )
-
-
-def _get_auth_status_dict(request: Request | None = None) -> dict:
-    """Helper to build consistent auth status response body."""
-    auth_enabled = is_auth_enabled()
-    logged_in = False
-    if auth_enabled and request:
-        cookie_val = request.cookies.get(COOKIE_NAME)
-        logged_in = verify_session(cookie_val) if cookie_val else False
-
-    # setupState determination:
-    # - enabled: auth is active
-    # - password_retained: auth disabled but password exists
-    # - no_password: auth disabled and no password exists
-    if auth_enabled:
-        setup_state = "enabled"
-    elif has_stored_password():
-        setup_state = "password_retained"
-    else:
-        setup_state = "no_password"
-
-    return {
-        "authEnabled": auth_enabled,
-        "loggedIn": logged_in,
-        "passwordSet": _password_set_for_response(auth_enabled),
-        "passwordChangeable": is_password_changeable() if auth_enabled else False,
-        "setupState": setup_state,
-    }
-
-
-@router.get(
-    "/status",
-    summary="Get auth status",
-    description="Returns whether auth is enabled and if the current request is logged in.",
-)
+@router.get("/status")
 async def auth_status(request: Request):
-    """Return authEnabled, loggedIn, passwordSet, passwordChangeable, setupState without requiring auth."""
-    return _get_auth_status_dict(request)
+    enabled = auth.is_auth_enabled()
+    principal = _principal(request) if enabled else None
+    has_admin = bool(auth.get_auth_service().list_users()) or auth.has_stored_password()
+    return {
+        "authEnabled": enabled,
+        "loggedIn": principal is not None,
+        "passwordSet": has_admin if enabled else False,
+        "passwordChangeable": enabled,
+        "setupState": ("enabled" if has_admin else "setup_required") if enabled else (
+            "password_retained" if has_admin else "no_password"
+        ),
+        "currentUser": (
+            {"id": principal.id, "username": principal.username, "role": principal.role}
+            if principal else None
+        ),
+        "registrationEnabled": False,
+    }
 
 
-@router.post(
-    "/settings",
-    summary="Update auth settings",
-    description=(
-        "Enable or disable password login. "
-        "When enabling without an existing password, password + passwordConfirm are required. "
-        "When re-enabling with a stored password, currentPassword is required. "
-        "When disabling auth (authEnabled=false) while auth is currently enabled, "
-        "currentPassword is required to re-authenticate the admin — a valid session cookie "
-        "alone is NOT enough for this high-risk action (CSRF / session-hijacking hardening "
-        "for Issue #1970)."
-    ),
-)
-async def auth_update_settings(request: Request, body: AuthSettingsRequest):
-    """Manage auth enablement from the settings page."""
-    target_enabled = body.auth_enabled
-    current_enabled = is_auth_enabled()
-    stored_password_exists = has_stored_password()
-
-    password = (body.password or "").strip()
-    confirm = (body.password_confirm or "").strip()
-    current_password = (body.current_password or "").strip()
-
-    if target_enabled:
-        if password or confirm:
-            if stored_password_exists:
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "error": "password_already_set",
-                        "message": "已存在管理员密码，请启用认证后通过修改密码功能更新",
-                    },
-                )
-            if not password:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "password_required", "message": "请输入要设置的管理员密码"},
-                )
-            if password != confirm:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "password_mismatch", "message": "两次输入的密码不一致"},
-                )
-            if has_stored_password():
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "error": "password_already_set",
-                        "message": "已存在管理员密码，请启用认证后通过修改密码功能更新",
-                    },
-                )
-            err = set_initial_password(password)
-            if err:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "invalid_password", "message": err},
-                )
-        elif not stored_password_exists:
-            return JSONResponse(
-                status_code=400,
-                content={"error": "password_required", "message": "开启密码登录前请先设置密码"},
-            )
-        else:
-            # P1 Vulnerability Fix: Enforce current-password check independent of global cached flag
-            # We must verify they actually possess a valid admin session, otherwise an attacker
-            # could hit a race condition when auth becomes enabled mid-flight.
-            # This triggers whenever trying to enable/keep enabled an existing auth setup.
-            cookie_val = request.cookies.get(COOKIE_NAME)
-            # if target_enabled is True here, they are requesting to enable or keep auth enabled
-            is_valid_session = cookie_val and verify_session(cookie_val)
-            
-            if not is_valid_session:
-                if not current_password:
-                    return JSONResponse(
-                        status_code=400,
-                        content={"error": "current_required", "message": "重新开启认证前请输入当前密码"},
-                    )
-                ip = get_client_ip(request)
-                if not check_rate_limit(ip):
-                    return JSONResponse(
-                        status_code=429,
-                        content={
-                            "error": "rate_limited",
-                            "message": "尝试次数过多，请稍后再试。",
-                        },
-                    )
-                if not verify_stored_password(current_password):
-                    record_login_failure(ip)
-                    return JSONResponse(
-                        status_code=401,
-                        content={"error": "invalid_password", "message": "当前密码错误"},
-                    )
-                clear_rate_limit(ip)
-    else:
-        # target_enabled is False here: caller wants to disable auth.
-        # High-risk action: require current admin password re-authentication even when
-        # the request carries a cryptographically valid session cookie. A leaked session
-        # cookie must never be enough to flip the system into an unauthenticated state
-        # (CSRF / session-hijacking hardening for Issue #1970).
-        if current_enabled:
-            if not current_password:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "current_required", "message": "关闭认证前请输入当前密码"},
-                )
-            ip = get_client_ip(request)
-            if not check_rate_limit(ip):
-                return JSONResponse(
-                    status_code=429,
-                    content={
-                        "error": "rate_limited",
-                        "message": "尝试次数过多，请稍后再试。",
-                    },
-                )
-            if not verify_stored_password(current_password):
-                record_login_failure(ip)
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "invalid_password", "message": "当前密码错误"},
-                )
-            clear_rate_limit(ip)
-
-    if target_enabled != current_enabled:
-        if not _apply_auth_enabled(target_enabled, request=request):
-            return JSONResponse(
-                status_code=500,
-                content={"error": "internal_error", "message": "更新认证设置失败"},
-            )
-        if not rotate_session_secret():
-            rollback_ok = _apply_auth_enabled(current_enabled, request=request)
-            if not rollback_ok:
-                logger.error("Failed to roll back auth state after session secret rotation failure")
-            return JSONResponse(
-                status_code=500,
-                content={"error": "internal_error", "message": "轮换会话密钥失败"},
-            )
-    else:
-        if not _apply_auth_enabled(target_enabled, request=request):
-            return JSONResponse(
-                status_code=500,
-                content={"error": "internal_error", "message": "更新认证设置失败"},
-            )
-
-    if target_enabled:
-        session_val = create_session()
-        if not session_val:
-            rollback_ok = _apply_auth_enabled(current_enabled, request=request)
-            if not rollback_ok:
-                logger.error("Failed to roll back auth state after session creation failure")
-            return JSONResponse(
-                status_code=500,
-                content={"error": "internal_error", "message": "创建会话失败"},
-            )
-        # We manually set loggedIn=True because the cookie is being set in this response
-        # and won't be visible in request.cookies until the NEXT request.
-        content = _get_auth_status_dict(request)
-        content["loggedIn"] = True
-        resp = JSONResponse(content=content)
-        _set_session_cookie(resp, session_val, request)
-        return resp
-
-    resp = JSONResponse(content=_get_auth_status_dict(request))
-    resp.delete_cookie(key=COOKIE_NAME, path="/")
-    return resp
-
-
-
-@router.post(
-    "/login",
-    summary="Login or set initial password",
-    description="Verify password and set session cookie. If password not set yet, accepts password+passwordConfirm.",
-)
+@router.post("/login")
 async def auth_login(request: Request, body: LoginRequest):
-    """Verify password or set initial password, set cookie on success. Returns 401 or 429 on failure."""
-    if not is_auth_enabled():
-        return JSONResponse(
-            status_code=400,
-            content={"error": "auth_disabled", "message": "尚未配置认证"},
-        )
-
-    password = (body.password or "").strip()
-    if not password:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "password_required", "message": "请输入密码"},
-        )
-
-    ip = get_client_ip(request)
-    if not check_rate_limit(ip):
-        return JSONResponse(
-            status_code=429,
-            content={
-                "error": "rate_limited",
-                "message": "尝试次数过多，请稍后再试。",
-            },
-        )
-
-    password_set = is_password_set()
-
-    if not password_set:
-        # First-time setup: require passwordConfirm
-        confirm = (body.password_confirm or "").strip()
-        if password != confirm:
-            record_login_failure(ip)
-            return JSONResponse(
-                status_code=400,
-                content={"error": "password_mismatch", "message": "两次输入的密码不一致"},
-            )
-        err = set_initial_password(password)
-        if err:
-            record_login_failure(ip)
-            return JSONResponse(
-                status_code=400,
-                content={"error": "invalid_password", "message": err},
-            )
-    else:
-        if not verify_password(password):
-            record_login_failure(ip)
-            return JSONResponse(
-                status_code=401,
-                content={"error": "invalid_password", "message": "密码错误"},
-            )
-
-    clear_rate_limit(ip)
-    session_val = create_session()
-    if not session_val:
-        return JSONResponse(
-            status_code=500,
-            content={"error": "internal_error", "message": "创建会话失败"},
-        )
-
-    resp = JSONResponse(content={"ok": True})
-    _set_session_cookie(resp, session_val, request)
-    return resp
+    if not auth.is_auth_enabled():
+        return _error("尚未配置认证", 400, "auth_disabled")
+    if not body.password:
+        return _error("请输入密码", 400, "password_required")
+    ip = auth.get_client_ip(request)
+    if not auth.check_rate_limit(ip):
+        return _error("尝试次数过多，请稍后再试", 429, "rate_limited")
+    service = auth.get_auth_service()
+    has_admin = bool(service.list_users())
+    if not has_admin:
+        # One-time bootstrap is not public registration: it creates the sole
+        # administrator only when the account database is completely empty.
+        if not body.password_confirm or body.password != body.password_confirm:
+            return _error("首次设置管理员需输入两次相同密码", 400, "password_mismatch")
+        try:
+            service.ensure_superadmin(body.username or "admin", body.password)
+        except AuthError as exc:
+            return _error(str(exc), 400, "invalid_bootstrap")
+    try:
+        auth.get_captcha_service().verify(body.captcha_id, body.captcha_answer, "login")
+    except CaptchaError as exc:
+        auth.record_login_failure(ip)
+        return _error(str(exc), 400, "invalid_captcha")
+    principal = auth.authenticate_user(body.username or "admin", body.password)
+    if principal is None:
+        auth.record_login_failure(ip)
+        return _error("账号或密码错误", 401, "invalid_credentials")
+    auth.clear_rate_limit(ip)
+    token = auth.create_user_session(principal.id)
+    response = JSONResponse({"ok": True})
+    _set_cookie(response, token, request)
+    return response
 
 
-@router.post(
-    "/change-password",
-    summary="Change password",
-    description="Change password. Requires valid session.",
-)
-async def auth_change_password(body: ChangePasswordRequest):
-    """Change password. Requires login."""
-    if not is_password_changeable():
-        return JSONResponse(
-            status_code=400,
-            content={"error": "not_changeable", "message": "无法通过网页修改密码"},
-        )
+@router.post("/logout")
+async def auth_logout(request: Request):
+    auth.revoke_user_session(request.cookies.get(auth.COOKIE_NAME, ""))
+    response = Response(status_code=204)
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return response
 
-    current = (body.current_password or "").strip()
-    new_pwd = (body.new_password or "").strip()
-    new_confirm = (body.new_password_confirm or "").strip()
 
-    if not current:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "current_required", "message": "请输入当前密码"},
-        )
-    if new_pwd != new_confirm:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "password_mismatch", "message": "两次输入的新密码不一致"},
-        )
+@router.post("/change-password")
+async def auth_change_password(request: Request, body: ChangePasswordRequest):
+    principal = _principal(request)
+    if principal is None:
+        return _error("请先登录", 401, "unauthorized")
+    if body.new_password != body.new_password_confirm:
+        return _error("两次输入的新密码不一致", 400, "password_mismatch")
+    try:
+        auth.get_auth_service().change_password(principal.id, body.current_password, body.new_password)
+    except AuthError as exc:
+        return _error(str(exc), 400, "invalid_password")
+    response = Response(status_code=204)
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return response
 
-    err = change_password(current, new_pwd)
-    if err:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "invalid_password", "message": err},
-        )
+
+@router.get("/users")
+async def list_users(request: Request):
+    try:
+        _require_superadmin(request)
+    except AuthError as exc:
+        return _error(str(exc), 403, "forbidden")
+    return {"users": [
+        {"id": user.id, "username": user.username, "role": user.role, "isActive": user.is_active}
+        for user in auth.get_auth_service().list_users()
+    ]}
+
+
+@router.post("/users", status_code=201)
+async def create_user(request: Request, body: CreateUserRequest):
+    try:
+        actor = _require_superadmin(request)
+    except AuthError as exc:
+        return _error(str(exc), 403, "forbidden")
+    try:
+        auth.get_captcha_service().verify(body.captcha_id, body.captcha_answer, "create_user")
+    except CaptchaError as exc:
+        return _error(str(exc), 400, "invalid_captcha")
+    try:
+        user = auth.get_auth_service().create_user(actor.id, body.username, body.password)
+    except AuthError as exc:
+        return _error(str(exc), 400, "invalid_user")
+    return {"id": user.id, "username": user.username, "role": user.role, "isActive": user.is_active}
+
+
+@router.post("/users/{user_id}/active")
+async def set_user_active(user_id: str, request: Request, body: ActiveRequest):
+    try:
+        actor = _require_superadmin(request)
+        auth.get_auth_service().set_user_active(actor.id, user_id, body.active)
+    except AuthError as exc:
+        return _error(str(exc), 400, "invalid_operation")
+    return {"ok": True}
+
+
+@router.post("/users/{user_id}/password")
+async def reset_user_password(user_id: str, request: Request, body: PasswordResetRequest):
+    try:
+        actor = _require_superadmin(request)
+        auth.get_auth_service().reset_password(actor.id, user_id, body.password)
+    except AuthError as exc:
+        return _error(str(exc), 400, "invalid_operation")
+    return {"ok": True}
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(user_id: str, request: Request):
+    try:
+        actor = _require_superadmin(request)
+        auth.get_auth_service().delete_user(actor.id, user_id)
+    except AuthError as exc:
+        return _error(str(exc), 400, "invalid_operation")
     return Response(status_code=204)
 
 
-@router.post(
-    "/logout",
-    summary="Logout",
-    description="Clear session cookie.",
-)
-async def auth_logout(request: Request):
-    """Clear session cookie."""
-    if is_auth_enabled() and not rotate_session_secret():
-        return JSONResponse(
-            status_code=500,
-            content={"error": "internal_error", "message": "注销会话失败"},
-        )
-    resp = Response(status_code=204)
-    resp.delete_cookie(key=COOKIE_NAME, path="/")
-    return resp
+@router.post("/settings")
+async def auth_update_settings(request: Request, body: AuthSettingsRequest):
+    try:
+        _require_superadmin(request)
+    except AuthError as exc:
+        return _error(str(exc), 403, "forbidden")
+    return _error("多用户模式下认证始终开启，不能通过网页关闭", 400, "auth_required")
+
+
+@router.post("/migrate-legacy")
+async def migrate_legacy(request: Request):
+    try:
+        _require_superadmin(request)
+    except AuthError as exc:
+        return _error(str(exc), 403, "forbidden")
+    admin = auth.migrate_legacy_admin()
+    return {"ok": admin is not None}
+
+
+# Compatibility helpers used by other endpoints and older tests.
+def _get_auth_status_dict(request: Request | None = None) -> dict:
+    if request is None:
+        return {"authEnabled": auth.is_auth_enabled(), "loggedIn": False, "currentUser": None}
+    principal = _principal(request)
+    return {
+        "authEnabled": auth.is_auth_enabled(),
+        "loggedIn": principal is not None,
+        "currentUser": {"id": principal.id, "username": principal.username, "role": principal.role} if principal else None,
+    }

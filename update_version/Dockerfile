@@ -20,8 +20,12 @@ WORKDIR /app/update_version/frontend
 COPY update_version/frontend/package.json update_version/frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
+COPY apps/dsa-web/package.json apps/dsa-web/package-lock.json /app/apps/dsa-web/
+RUN --mount=type=cache,target=/root/.npm npm --prefix /app/apps/dsa-web ci
+
 COPY update_version/frontend/ ./
-RUN npm run build
+COPY apps/dsa-web/ /app/apps/dsa-web/
+RUN npm run build && npm --prefix /app/apps/dsa-web run build:auth
 
 FROM python:3.11-slim-bookworm
 
@@ -73,6 +77,7 @@ COPY update_version/backend/ ./update_version/backend/
 COPY update_version/db/ ./update_version/db/
 COPY update_version/services/ ./update_version/services/
 COPY update_version/__init__.py ./update_version/
+COPY --from=web-builder /app/apps/dsa-web/dist-auth ./apps/dsa-web/dist-auth
 COPY --from=web-builder /app/update_version/frontend/dist ./update_version/frontend/dist
 
 # efinance 把搜索缓存写进自身安装包的 data 目录（默认 root 属主），容器以 dsa
@@ -123,6 +128,7 @@ RUN printf '%s\n' \
     'from api.endpoints_v2 import router' \
     'from api.endpoints_hot import _load_main_hot_analysis' \
     'import app' \
+    'from core.shared_auth import install_auth_routes' \
     > /tmp/smoke_backend.py && \
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app \
       python -B /tmp/smoke_main.py && \
@@ -136,6 +142,9 @@ RUN printf '%s\n' \
     rm -rf /app/update_version/data/*.db /app/update_version/backend/data/*.db
 
 ENV PYTHONUNBUFFERED=1
+# 共享认证与主项目模块使用同一主应用数据目录；扩展自己的 V4_DB_PATH/V4_HISTORY_PATH
+# 仍是独立卷。该默认值同时适用于 docker run 与未设置 DATABASE_PATH 的裸进程。
+ENV DATABASE_PATH=/app/data/stock_analysis.db
 # 主项目模块的 DATABASE_PATH 由 compose 指到持久卷（见 docker-compose.yml）；
 # 这里列出的可写目录用于 bind mount 权限修复。
 # /home/dsa/.longbridge 必须列出来：设置 DSA_WRITABLE_DIRS 会**覆盖** entrypoint

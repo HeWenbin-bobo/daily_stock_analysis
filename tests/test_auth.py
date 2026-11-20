@@ -20,6 +20,8 @@ def _reset_auth_globals() -> None:
     auth._password_hash_salt = None
     auth._password_hash_stored = None
     auth._rate_limit = {}
+    auth._auth_service = None
+    auth._captcha_service = None
 
 
 class AuthValidationTestCase(unittest.TestCase):
@@ -86,19 +88,17 @@ class AuthSessionTestCase(unittest.TestCase):
         with patch.object(auth, "_is_auth_enabled_from_env", return_value=auth_enabled):
             with patch.object(auth, "_get_data_dir", return_value=self.data_dir):
                 auth._auth_enabled = auth_enabled
+                if not auth.get_auth_service().list_users():
+                    auth.get_auth_service().ensure_superadmin("admin", "test-password")
                 if test_fn:
                     return test_fn()
 
-    def test_create_session_returns_signed_payload(self) -> None:
+    def test_create_session_returns_opaque_payload(self) -> None:
         def run():
             tok = auth.create_session()
             self.assertTrue(tok, "session token should be non-empty")
-            parts = tok.split(".")
-            self.assertEqual(len(parts), 3, "format: nonce.ts.signature")
-            nonce, ts, sig = parts
-            self.assertTrue(nonce)
-            self.assertTrue(ts.isdigit())
-            self.assertTrue(sig)
+            self.assertGreater(len(tok), 32)
+            self.assertNotIn(".", tok, "opaque random tokens carry no user data")
             return tok
 
         self._patch_env_and_run(test_fn=run)
@@ -112,11 +112,10 @@ class AuthSessionTestCase(unittest.TestCase):
 
     def test_verify_session_expired(self) -> None:
         def run():
-            past = time.time() - 48 * 3600
-            with patch.object(auth, "time") as mock_time:
-                mock_time.time.return_value = past
-                tok = auth.create_session()
-            self.assertFalse(auth.verify_session(tok), "48h-old token should be expired")
+            tok = auth.create_session()
+            with auth.get_auth_service()._connect() as conn:
+                conn.execute("UPDATE sessions SET expires_at = 1 WHERE token_hash = ?", (auth.get_auth_service()._token_hash(tok),))
+            self.assertFalse(auth.verify_session(tok), "expired database session must be rejected")
 
         self._patch_env_and_run(test_fn=run)
 
@@ -149,12 +148,10 @@ class AuthSessionTestCase(unittest.TestCase):
             secret_path.write_bytes(b"x")
             secret_path.chmod(0o600)
 
-            tok = auth.create_session()
-            self.assertTrue(tok)
-
-            new_secret = secret_path.read_bytes()
-            self.assertEqual(len(new_secret), 32)
-            self.assertNotEqual(new_secret, b"x")
+            with patch.object(auth, "_load_session_secret", wraps=auth._load_session_secret) as load_secret:
+                secret = auth._get_session_secret()
+                self.assertEqual(len(secret), 32)
+                load_secret.assert_called_once()
 
         self._patch_env_and_run(test_fn=run)
 
@@ -241,9 +238,9 @@ class AuthSetPasswordTestCase(unittest.TestCase):
 
     def test_refresh_auth_state_clears_session_secret_cache(self) -> None:
         def run():
-            first_secret = auth.create_session()
-            self.assertTrue(first_secret)
-            self.assertIsNotNone(auth._session_secret)
+            auth.get_auth_service().ensure_superadmin("admin", "test-password")
+            first_secret = auth._get_session_secret()
+            self.assertIsNotNone(first_secret)
 
             auth._session_secret = b"x" * 32
             auth.refresh_auth_state()

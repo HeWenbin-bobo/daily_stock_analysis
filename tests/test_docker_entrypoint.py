@@ -304,9 +304,14 @@ def test_v2_compose_mounts_persistent_state_and_env() -> None:
     volumes = service["volumes"]
     assert "./backend/data:/app/update_version/backend/data" in volumes
     assert "./data:/app/update_version/data" in volumes
-    # 主项目模块（PortfolioService / llm usage / ETF 报告）按仓库根写路径，
-    # 不挂载时组合账户、交易、用量与报告在容器重建后全部丢失。
-    assert "./data/main:/app/data" in volumes
+    # 主项目数据库、密码哈希和签名会话密钥必须共用主应用数据卷；
+    # 扩展的 V4 业务库与 history 仍使用上面的独立卷，避免写竞争。
+    assert "../data:/app/data:ro" in volumes
+    assert not any(str(volume).endswith(":/app/data") for volume in volumes)
+    assert any(
+        item.startswith("DSA_AUTH_SERVICE_URL=http://host.docker.internal:")
+        for item in service["environment"]
+    )
     assert "./reports:/app/reports" in volumes
     assert service["environment"]
     assert "DATABASE_PATH=/app/data/stock_analysis.db" in service["environment"]

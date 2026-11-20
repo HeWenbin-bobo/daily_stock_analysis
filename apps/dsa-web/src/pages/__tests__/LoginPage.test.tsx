@@ -2,11 +2,14 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import LoginPage from '../LoginPage';
 
-const { navigate, useSearchParamsMock, useAuthMock } = vi.hoisted(() => ({
+const { navigate, useSearchParamsMock, useAuthMock, getCaptcha } = vi.hoisted(() => ({
   navigate: vi.fn(),
   useSearchParamsMock: vi.fn(),
   useAuthMock: vi.fn(),
+  getCaptcha: vi.fn(),
 }));
+
+vi.mock('../../api/auth', () => ({ authApi: { getCaptcha } }));
 
 vi.mock('../../hooks', () => ({
   useAuth: () => useAuthMock(),
@@ -25,6 +28,7 @@ describe('LoginPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     document.documentElement.className = 'light';
+    getCaptcha.mockResolvedValue({ id: 'captcha-id', image: 'data:image/svg+xml;base64,dGVzdA==', expiresIn: 300 });
     useSearchParamsMock.mockReturnValue([new URLSearchParams('redirect=%2Fsettings')]);
   });
 
@@ -37,9 +41,11 @@ describe('LoginPage', () => {
     });
 
     render(<LoginPage />);
+    await screen.findByAltText('验证码');
 
     fireEvent.change(screen.getByLabelText('管理员密码'), { target: { value: 'passwd6' } });
     fireEvent.change(screen.getByLabelText('确认密码'), { target: { value: 'passwd7' } });
+    fireEvent.change(screen.getByLabelText('验证码'), { target: { value: 'A2B3C' } });
     fireEvent.click(screen.getByRole('button', { name: '完成设置并登录' }));
 
     expect(await screen.findByText('两次输入的密码不一致')).toBeInTheDocument();
@@ -56,8 +62,10 @@ describe('LoginPage', () => {
     });
 
     render(<LoginPage />);
+    await screen.findByAltText('验证码');
 
     fireEvent.change(screen.getByLabelText('登录密码'), { target: { value: 'passwd6' } });
+    fireEvent.change(screen.getByLabelText('验证码'), { target: { value: 'A2B3C' } });
     fireEvent.click(screen.getByRole('button', { name: '授权进入工作台' }));
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/settings', { replace: true }));

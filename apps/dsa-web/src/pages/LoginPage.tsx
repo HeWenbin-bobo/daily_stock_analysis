@@ -6,8 +6,9 @@ import { Button, Input, ParticleBackground } from '../components/common';
 import { UiLanguageToggle } from '../components/i18n/UiLanguageToggle';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ParsedApiError } from '../api/error';
-import { isParsedApiError } from '../api/error';
+import { isParsedApiError, getParsedApiError } from '../api/error';
 import { useAuth } from '../hooks';
+import { authApi, type CaptchaChallenge } from '../api/auth';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { SettingsAlert } from '../components/settings';
 import { resolveLoginRedirect } from '../utils/loginRedirect';
@@ -24,12 +25,29 @@ const LoginPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const redirect = resolveLoginRedirect(searchParams.get('redirect'));
 
+  const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [captcha, setCaptcha] = useState<CaptchaChallenge | null>(null);
+  const [captchaAnswer, setCaptchaAnswer] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | ParsedApiError | null>(null);
 
-  const isFirstTime = setupState === 'no_password' || !passwordSet;
+  const isFirstTime = setupState === 'no_password' || setupState === 'setup_required' || !passwordSet;
+
+  const refreshCaptcha = async () => {
+    try {
+      const next = await authApi.getCaptcha('login');
+      setCaptcha(next);
+      setCaptchaAnswer('');
+    } catch (err) {
+      setError(getParsedApiError(err));
+    }
+  };
+
+  useEffect(() => {
+    void refreshCaptcha();
+  }, []);
 
   // 3D Tilt effect values
   const mouseX = useMotionValue(0);
@@ -53,17 +71,22 @@ const LoginPage: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!captcha || !captchaAnswer.trim()) {
+      setError('请输入图片验证码');
+      return;
+    }
     if (isFirstTime && password !== passwordConfirm) {
       setError(t('login.passwordMismatch'));
       return;
     }
     setIsSubmitting(true);
     try {
-      const result = await login(password, isFirstTime ? passwordConfirm : undefined);
+      const result = await login(username, password, captcha.id, captchaAnswer, isFirstTime ? passwordConfirm : undefined);
       if (result.success) {
         navigate(redirect, { replace: true });
       } else {
         setError(result.error ?? t('login.loginFailed'));
+        await refreshCaptcha();
       }
     } finally {
       setIsSubmitting(false);
@@ -165,7 +188,7 @@ const LoginPage: React.FC = () => {
                 ) : (
                   <>
                     <Lock className="h-5 w-5 text-[var(--login-accent-text)]" />
-                    <span>{t('login.adminLogin')}</span>
+                    <span>账号登录</span>
                   </>
                 )}
               </h1>
@@ -178,6 +201,17 @@ const LoginPage: React.FC = () => {
 
             <form onSubmit={handleSubmit} className="space-y-6">
               <div className="space-y-4">
+                <Input
+                  id="username"
+                  type="text"
+                  appearance="login"
+                  label="账号"
+                  placeholder="请输入登录账号"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  disabled={isSubmitting}
+                  autoComplete="username"
+                />
                 <Input
                   id="password"
                   type="password"
@@ -208,6 +242,26 @@ const LoginPage: React.FC = () => {
                     autoComplete="new-password"
                   />
                 )}
+              </div>
+
+              <div className="space-y-2">
+                <label htmlFor="captcha" className="text-sm font-medium text-[var(--login-text-primary)]">人机校验</label>
+                <div className="flex items-center gap-3">
+                  {captcha && <img src={captcha.image} alt="验证码" className="h-16 w-[190px] rounded-xl border border-[var(--login-border-card)] bg-white" />}
+                  <Button type="button" variant="secondary" onClick={() => void refreshCaptcha()} disabled={isSubmitting}>刷新</Button>
+                </div>
+                <Input
+                  id="captcha"
+                  type="text"
+                  appearance="login"
+                  label="验证码"
+                  placeholder="输入图片中的字符"
+                  value={captchaAnswer}
+                  onChange={(e) => setCaptchaAnswer(e.target.value.toUpperCase())}
+                  disabled={isSubmitting}
+                  autoComplete="off"
+                  maxLength={5}
+                />
               </div>
 
               {error && (

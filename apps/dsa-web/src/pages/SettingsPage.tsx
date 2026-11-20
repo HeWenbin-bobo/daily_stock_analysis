@@ -12,8 +12,8 @@ import { systemConfigApi } from '../api/systemConfig';
 import { ApiErrorAlert, Button, ConfirmDialog, EmptyState } from '../components/common';
 import {
   AgentBackendStatusPanel,
-  AuthSettingsCard,
   ChangePasswordCard,
+  UserManagementCard,
   GenerationBackendStatusPanel,
   IntelligentImport,
   LLMChannelEditor,
@@ -686,7 +686,7 @@ const SchedulerSettingsCard: React.FC<SchedulerSettingsCardProps> = ({
 };
 
 const SettingsPage: React.FC = () => {
-  const { authEnabled, passwordChangeable } = useAuth();
+  const { authEnabled, passwordChangeable, currentUser } = useAuth();
   const location = useLocation();
   const { language: uiLanguage, t } = useUiLanguage();
   const [envBackupActionError, setEnvBackupActionError] = useState<ParsedApiError | null>(null);
@@ -811,8 +811,10 @@ const SettingsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (currentUser?.role === 'superadmin') {
+      void load();
+    }
+  }, [load, currentUser?.role]);
 
   useEffect(() => {
     const requestedCategory = new URLSearchParams(location.search).get('category');
@@ -1216,16 +1218,6 @@ const SettingsPage: React.FC = () => {
   const activeCategoryTitle = getCategoryTitle(activeCategory as SystemConfigCategory, t('settings.activePanelTitle'), uiLanguage);
   const activeCategoryDescription = getCategoryDescription(activeCategory as SystemConfigCategory, '', uiLanguage);
   const selectedAgentBackend = (rawActiveItemMap.get('AGENT_BACKEND') || 'auto').trim().toLowerCase();
-  const selectedAgentArch = (rawActiveItemMap.get('AGENT_ARCH') || 'single').trim().toLowerCase();
-  const hasCodexArchitectureConflict = selectedAgentBackend === 'codex_app_server' && selectedAgentArch !== 'single';
-  const codexArchitectureIssue: ConfigValidationIssue = {
-    key: 'AGENT_ARCH',
-    code: 'unsupported_agent_arch',
-    message: t('settings.agentBackendSingleOnly'),
-    severity: 'error',
-    expected: 'single',
-    actual: selectedAgentArch,
-  };
   const activeConfigPanel = hasActiveConfigItems ? (
     <SettingsSectionCard
       title={activeCategoryTitle}
@@ -1234,9 +1226,7 @@ const SettingsPage: React.FC = () => {
       {visibleActiveItems.length ? (
         <div className="divide-y divide-[var(--settings-border-soft)] overflow-hidden rounded-lg border border-[var(--settings-border)] bg-[var(--settings-surface)]">
           {visibleActiveItems.map((item) => {
-            const fieldIssues = item.key === 'AGENT_ARCH' && hasCodexArchitectureConflict
-              ? [...(issueByKey[item.key] || []), codexArchitectureIssue]
-              : issueByKey[item.key] || [];
+            const fieldIssues = issueByKey[item.key] || [];
             return (
               <SettingsField
                 key={item.key}
@@ -1285,6 +1275,17 @@ const SettingsPage: React.FC = () => {
       className="settings-surface-panel settings-border-strong border-none bg-transparent shadow-none"
     />
   );
+
+  if (currentUser?.role !== 'superadmin') {
+    return (
+      <div className="settings-page min-h-full space-y-4 px-4 pb-6 pt-4 md:px-6">
+        <SettingsSectionCard title="个人账号" description="当前为普通用户，可修改自己的登录密码。用户管理与全局系统设置仅唯一超级管理员可用。">
+          <p className="text-sm text-muted-text">已登录账号：{currentUser?.username}</p>
+        </SettingsSectionCard>
+        {passwordChangeable ? <ChangePasswordCard /> : null}
+      </div>
+    );
+  }
 
   return (
     <div className="settings-page min-h-full px-4 pb-6 pt-4 md:px-6">
@@ -1422,7 +1423,7 @@ const SettingsPage: React.FC = () => {
                 ) : null}
               </SettingsSectionCard>
             ) : null}
-            {activeCategory === 'system' ? <AuthSettingsCard /> : null}
+            {activeCategory === 'system' && currentUser?.role === 'superadmin' ? <UserManagementCard /> : null}
             {activeCategory === 'system' || schedulerOverrideFromUi !== null ? (
               <div hidden={activeCategory !== 'system'}>
               <SchedulerSettingsCard
@@ -1674,9 +1675,7 @@ const SettingsPage: React.FC = () => {
                     items={agentBackendDraftItems}
                     maskToken={maskToken}
                     selectedBackend={selectedAgentBackend}
-                    agentArch={selectedAgentArch}
                     disabled={isSaving || isLoading || isImportingEnv}
-                    onUseSingleAgent={() => setDraftValue('AGENT_ARCH', 'single')}
                     onEnableAgentMode={() => setDraftValue('AGENT_MODE', 'true')}
                   />
                 </SettingsSectionCard>

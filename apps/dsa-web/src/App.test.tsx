@@ -78,6 +78,7 @@ vi.mock('./pages/LoginPage', () => ({
 
 function makeAuthState(overrides: Partial<AuthState> = {}): AuthState {
   return {
+    currentUser: null,
     authEnabled: false,
     loggedIn: false,
     passwordSet: false,

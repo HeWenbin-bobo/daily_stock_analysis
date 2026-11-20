@@ -156,6 +156,7 @@ vi.mock('../../components/settings', async () => {
   const { LLMChannelEditor: RealLLMChannelEditor } = await vi.importActual<typeof import('../../components/settings/LLMChannelEditor')>('../../components/settings/LLMChannelEditor');
   return ({
   AuthSettingsCard: () => <div>认证与登录保护</div>,
+  UserManagementCard: () => <div>用户管理</div>,
   ChangePasswordCard: () => <div>修改密码</div>,
   IntelligentImport: ({ onMerged }: { onMerged: (value: string) => void }) => (
     <button type="button" onClick={() => onMerged('SZ000001,SZ000002')}>
@@ -211,20 +212,15 @@ vi.mock('../../components/settings', async () => {
   AgentBackendStatusPanel: ({
     items,
     selectedBackend,
-    agentArch,
-    onUseSingleAgent,
   }: {
     items: Array<{ key: string; value: string }>;
     selectedBackend: string;
-    agentArch: string;
-    onUseSingleAgent: () => void;
   }) => (
     <div data-testid="agent-backend-status-panel-mock">
       <span data-testid="agent-backend-status-items">
         {items.map((item) => `${item.key}=${item.value}`).join('|')}
       </span>
-      <span>{selectedBackend}:{agentArch}</span>
-      <button type="button" onClick={onUseSingleAgent}>切换为单 Agent</button>
+      <span>{selectedBackend}</span>
     </div>
   ),
   NotificationTestPanel: ({ items }: { items: Array<{ key: string; value: string }> }) => (
@@ -688,6 +684,7 @@ describe('SettingsPage', () => {
     useAuthMock.mockReturnValue({
       authEnabled: true,
       passwordChangeable: true,
+      currentUser: { id: 'admin-id', username: 'admin', role: 'superadmin' },
       refreshStatus,
     });
     useSystemConfigMock.mockReturnValue(buildSystemConfigState());
@@ -709,7 +706,7 @@ describe('SettingsPage', () => {
     renderSettingsPage();
 
     expect(await screen.findByRole('heading', { name: '系统设置' })).toBeInTheDocument();
-    expect(screen.getByText('认证与登录保护')).toBeInTheDocument();
+    expect(screen.getByText('用户管理')).toBeInTheDocument();
     expect(screen.getByText('修改密码')).toBeInTheDocument();
     expect(load).toHaveBeenCalled();
   });
@@ -1172,7 +1169,7 @@ describe('SettingsPage', () => {
     expect(settingsPanelErrorBoundary).toHaveBeenCalledWith('Agent 设置');
   });
 
-  it('integrates one Agent backend selector and keeps Codex limits editable as unsaved draft actions', () => {
+  it('keeps retired settings visible for correction without an architecture workaround', () => {
     const configState = buildSystemConfigState();
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'agent',
@@ -1202,14 +1199,13 @@ describe('SettingsPage', () => {
     expect(screen.getByTestId('settings-field-AGENT_MAX_STEPS')).toHaveAttribute('data-disabled', 'false');
     expect(screen.getByTestId('settings-field-AGENT_ARCH')).toHaveAttribute(
       'data-issues',
-      'unsupported_agent_arch',
+      '',
     );
     expect(screen.getByTestId('agent-backend-status-items')).toHaveTextContent(
       'AGENT_BACKEND=codex_app_server|AGENT_ARCH=multi',
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '切换为单 Agent' }));
-    expect(setDraftValue).toHaveBeenCalledWith('AGENT_ARCH', 'single');
+    expect(screen.queryByRole('button', { name: '切换为单 Agent' })).not.toBeInTheDocument();
     expect(save).not.toHaveBeenCalled();
   });
 
@@ -2484,7 +2480,7 @@ describe('SettingsPage', () => {
           },
           {
             key: 'LLM_MY_PROXY_MODELS',
-            value: 'gpt-5.5',
+            value: 'gpt-6.1-sol',
             rawValueExists: true,
             isMasked: false,
             schema: {
@@ -2563,6 +2559,7 @@ describe('SettingsPage', () => {
     useAuthMock.mockReturnValue({
       authEnabled: false,
       passwordChangeable: false,
+      currentUser: { id: 'admin-id', username: 'admin', role: 'superadmin' },
       refreshStatus,
     });
 
@@ -2586,6 +2583,7 @@ describe('SettingsPage', () => {
     useAuthMock.mockReturnValue({
       authEnabled: true,
       passwordChangeable: true,
+      currentUser: { id: 'admin-id', username: 'admin', role: 'superadmin' },
       refreshStatus,
     });
 

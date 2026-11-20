@@ -35,6 +35,7 @@ const AppContent: React.FC = () => {
   const location = useLocation();
   const { authEnabled, loggedIn, isLoading, loadError, refreshStatus } = useAuth();
   const { t } = useUiLanguage();
+  const authOnly = import.meta.env.VITE_DSA_AUTH_ONLY === 'true';
 
   useEffect(() => {
     useAgentChatStore.getState().setCurrentRoute(location.pathname);
@@ -62,7 +63,7 @@ const AppContent: React.FC = () => {
   }
 
   if (authEnabled && !loggedIn) {
-    if (location.pathname === '/login') {
+    if (location.pathname === '/login' || authOnly) {
       return (
         <StandaloneRouteBoundary>
           <LoginPage />
@@ -73,10 +74,16 @@ const AppContent: React.FC = () => {
     return <Navigate to={`/login?redirect=${redirect}`} replace />;
   }
 
-  if (location.pathname === '/login') {
+  if (location.pathname === '/login' || authOnly) {
     // Auth refresh may render this boundary before LoginPage's submit resolves.
     // Both paths must choose the same validated destination.
     const redirect = resolveLoginRedirect(new URLSearchParams(location.search).get('redirect'));
+    if (authOnly) {
+      // The login-only bundle does not host the Vue application. Leave the
+      // React document entirely instead of rendering its wildcard NotFound page.
+      window.location.replace(redirect);
+      return <PageLoadingFallback />;
+    }
     return <Navigate to={redirect} replace />;
   }
 

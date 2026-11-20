@@ -40,6 +40,9 @@ if BACKEND_DIR not in sys.path[:1]:
 _TEST_DB_DIR = tempfile.mkdtemp(prefix="dsa_v2_tests_")
 os.environ.setdefault("V4_DB_PATH", os.path.join(_TEST_DB_DIR, "v2_dev.db"))
 os.environ.setdefault("V4_HISTORY_PATH", os.path.join(_TEST_DB_DIR, "history.db"))
+# Historical tests exercise business endpoints without an administrator session.
+# Dedicated auth tests enable it explicitly and cover the fail-closed default.
+os.environ.setdefault("ADMIN_AUTH_ENABLED", "false")
 
 import pytest
 

@@ -180,4 +180,4 @@ curl -X POST {DSA_BASE_URL}/api/v1/agent/chat \
 
 ## 认证说明
 
-默认情况下 DSA API 无需认证。若在 `.env` 中启用了 `ADMIN_AUTH_ENABLED=true`，则需在 Skill 调用时携带登录后获得的 Cookie，具体方式取决于 openclaw 的 HTTP 工具能力（当前 API 仅支持 Cookie 认证，不支持 Bearer Token）。
+新部署默认要求登录。HTTP 客户端需先调用 `/api/v1/auth/login`，提交账号、密码和一次性人机验证码，并在后续请求中携带不透明会话 Cookie（当前不支持 Bearer Token），具体方式取决于 openclaw 的 HTTP 工具能力。仅限可信网络中的纯 API/定时部署，可显式设置 `ADMIN_AUTH_ENABLED=false` 恢复无认证模式；不要在公网 Web 部署中关闭。

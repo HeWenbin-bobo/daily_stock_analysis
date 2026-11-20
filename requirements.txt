@@ -12,7 +12,9 @@ exchange-calendars>=4.13.0   # Trading calendars; 4.5.x is incompatible with pan
 
 # Data source dependencies, ordered by fallback priority
 efinance>=0.5.5             # Priority 0: East Money data source https://github.com/Micro-sheep/efinance
-akshare>=1.12.0             # Priority 1: East Money crawler data source
+akshare>=1.12.0,<1.20.0     # Priority 1: East Money crawler data source; 1.20 moved file_fold to data and reworked its HTTP layer
+# Older mini-racer frozen loaders search the bundle root instead of the package directory.
+mini-racer>=0.13.2; platform_system != "Linux"  # Desktop V8 runtime; keep Linux's AkShare dependency unchanged
 tushare>=1.4.0              # Priority 2: Tushare Pro API
 pytdx>=1.72                 # Priority 2: Tongdaxin quote servers
 baostock>=0.8.0             # Priority 3: Baostock data
@@ -39,15 +41,9 @@ orjson>=3.10,<4             # LiteLLM runtime JSON dependency; explicitly bundle
 
 # AI analysis
 # Keep the historical minimum version while excluding quarantined builds and avoiding future major breaks.
-litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0   # Unified LLM client (Gemini/Anthropic/OpenAI/DeepSeek etc.)
-# litellm 1.106+ imports ``mcp`` unconditionally when a completion carries
-# ``tools`` (agent/function-calling path) and raises ``ModuleNotFoundError`` when
-# it is absent. In litellm that package is only declared under the ``proxy`` /
-# ``mcp`` extras, so a plain install produced images where every Agent
-# analysis failed with ``All LLM models failed. Last error: No module named 'mcp'``.
-# Pin it here so the function-calling path works out of the box; older litellm
-# releases simply never import it. Constraint mirrors litellm's own extra
-# (``mcp>=2.2.0,<3``) to avoid a second, conflicting copy.
+litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0; python_version >= "3.11"   # Unified LLM client (Gemini/Anthropic/OpenAI/DeepSeek etc.)
+litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.98.0; python_version < "3.11"    # 1.98 imports typing.NotRequired, which needs Python 3.11
+# Keep the function-calling runtime used by the supported LiteLLM releases.
 mcp>=2.2.0,<3
 tiktoken>=0.8.0,<0.12.0    # BPE tokenizer for LLM token counting (pin <0.12 to avoid plugin registration issues, #537)
 openai>=1.0.0               # OpenAI SDK (transitive dependency of litellm, kept explicit)
@@ -82,6 +78,7 @@ jinja2>=3.1.0               # Jinja2 template engine for report rendering
 fastapi>=0.109.0            # Modern Python Web framework
 uvicorn[standard]>=0.27.0   # ASGI server
 python-multipart>=0.0.6     # FastAPI File/Form upload support
+fastapi-guard>=8.1.1        # Optional security middleware (GUARD_ENABLED=true): rate limit, IP allowlist, request screening
 
 # Public macroeconomic tools
 # `src/agent/tools/fxmacrodata_tools.py` imports `fxmacrodata_public` at module

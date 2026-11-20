@@ -9,6 +9,6 @@ export * from './SettingsLoading';
 export * from './SettingsPanelErrorBoundary';
 export * from './SettingsSectionCard';
 export * from './SettingsCategoryNav';
-export * from './AuthSettingsCard';
+export * from './UserManagementCard';
 export * from './GenerationBackendStatusPanel';
 export * from './AgentBackendStatusPanel';

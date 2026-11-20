@@ -1,7 +1,7 @@
 import type React from 'react';
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { createParsedApiError, getParsedApiError, type ParsedApiError } from '../api/error';
-import { authApi } from '../api/auth';
+import { authApi, type CurrentUser } from '../api/auth';
 import { useStockPoolStore } from '../stores';
 
 type AuthContextValue = {
@@ -9,10 +9,11 @@ type AuthContextValue = {
   loggedIn: boolean;
   passwordSet: boolean;
   passwordChangeable: boolean;
-  setupState: 'enabled' | 'password_retained' | 'no_password';
+  setupState: 'enabled' | 'password_retained' | 'no_password' | 'setup_required';
   isLoading: boolean;
   loadError: ParsedApiError | null;
-  login: (password: string, passwordConfirm?: string) => Promise<{ success: boolean; error?: ParsedApiError }>;
+  currentUser: CurrentUser | null;
+  login: (username: string, password: string, captchaId: string, captchaAnswer: string, passwordConfirm?: string) => Promise<{ success: boolean; error?: ParsedApiError }>;
   changePassword: (
     currentPassword: string,
     newPassword: string,
@@ -43,7 +44,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loggedIn, setLoggedIn] = useState(false);
   const [passwordSet, setPasswordSet] = useState(false);
   const [passwordChangeable, setPasswordChangeable] = useState(false);
-  const [setupState, setSetupState] = useState<'enabled' | 'password_retained' | 'no_password'>('no_password');
+  const [setupState, setSetupState] = useState<'enabled' | 'password_retained' | 'no_password' | 'setup_required'>('no_password');
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<ParsedApiError | null>(null);
 
@@ -56,6 +58,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoggedIn(status.loggedIn);
       setPasswordSet(status.passwordSet ?? false);
       setPasswordChangeable(status.passwordChangeable ?? false);
+      setCurrentUser(status.currentUser ?? null);
       setSetupState(status.setupState);
       if (status.authEnabled && !status.loggedIn) {
         useStockPoolStore.getState().resetDashboardState();
@@ -66,6 +69,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoggedIn(false);
       setPasswordSet(false);
       setPasswordChangeable(false);
+      setCurrentUser(null);
       setSetupState('no_password');
       useStockPoolStore.getState().resetDashboardState();
     } finally {
@@ -79,11 +83,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback(
     async (
+      username: string,
       password: string,
+      captchaId: string,
+      captchaAnswer: string,
       passwordConfirm?: string
     ): Promise<{ success: boolean; error?: ParsedApiError }> => {
       try {
-        await authApi.login(password, passwordConfirm);
+        await authApi.login(username, password, captchaId, captchaAnswer, passwordConfirm);
         await fetchStatus();
         return { success: true };
       } catch (err: unknown) {
@@ -129,6 +136,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         authEnabled,
         loggedIn,
+        currentUser,
         passwordSet,
         passwordChangeable,
         setupState,

@@ -79,7 +79,7 @@ Grok Bot Skill 正文见 [`docs/examples/grok_bot/SKILL.md`](examples/grok_bot/S
 
 ## 认证
 
-默认 DSA API 无需认证。若 `ADMIN_AUTH_ENABLED=true`，当前只支持登录后的 Cookie，**不支持 Bearer Token**。Grok Bot 若只能带 `Authorization: Bearer`，先保持 API 不鉴权并限制监听网段，或在反代层做独立鉴权；不要把 `XAI_API_KEY` 当成 DSA API 的鉴权密钥。
+新部署默认要求登录，当前只支持不透明会话 Cookie，**不支持 Bearer Token**。Grok Bot 需先通过 `/api/v1/auth/login` 使用账号、密码和一次性人机验证码建立会话；若只能带 `Authorization: Bearer`，在受控 API 部署中显式设置 `ADMIN_AUTH_ENABLED=false` 并限制监听网段，或在反代层做独立鉴权。不要把 `XAI_API_KEY` 当成 DSA API 的鉴权密钥，也不要在公网 Web 部署中关闭认证。
 
 ## 明确不做的事
 

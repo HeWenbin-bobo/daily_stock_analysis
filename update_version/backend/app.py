@@ -26,6 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from core.security_headers import SecurityHeadersMiddleware
+from core.shared_auth import SharedAuthMiddleware, install_auth_routes
 from core import cron as cron_mod
 from core import data_source as ds
 from api.endpoints_v2 import router as v2_router
@@ -58,8 +59,11 @@ def _metrics_inc(key: str, n: int = 1) -> None:
 # ============================================================================
 class UserIDMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        header_uid = request.headers.get("X-User-Id")
-        request.state.user_id = header_uid if header_uid else None
+        # X-User-Id is not an authentication mechanism. SharedAuthMiddleware
+        # establishes the principal; retain the header only in the explicit
+        # unauthenticated local-development compatibility mode.
+        if not hasattr(request.state, "user_id"):
+            request.state.user_id = request.headers.get("X-User-Id") or None
         response = await call_next(request)
         return response
 
@@ -178,12 +182,14 @@ def create_app() -> FastAPI:
     # request_id 最早拿到方法/路径/开始时间用于打日志。
     app.add_middleware(RequestIDMiddleware)
     app.add_middleware(UserIDMiddleware)
+    app.add_middleware(SharedAuthMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     cors_origins = _resolve_cors_origins()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_credentials=False,
+        # Credentialed CORS is allowed only for explicit origins, never '*'.
+        allow_credentials=cors_origins != ["*"],
         # 显式白名单而非 '*'，避免放开不必要的方法/头
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         # ★ Round 19 修复(M4)：放行 X-User-Id，否则跨域部署时携带该头会被 preflight 拒绝，
@@ -269,6 +275,8 @@ def create_app() -> FastAPI:
         merged.update(ds.get_metrics())
         merged.update(llm_mod.get_llm_metrics())
         return JSONResponse(content=merged)
+
+    install_auth_routes(app)
 
     app.include_router(v2_router, prefix="/api/v2", tags=["v2"])
     app.include_router(hot_router, prefix="/api/v2", tags=["hot"])

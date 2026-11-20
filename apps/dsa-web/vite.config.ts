@@ -212,9 +212,11 @@ const getVendorChunkName = (id: string): string | undefined => {
 }
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  base: mode === 'auth' ? '/dsa-auth-assets/' : '/',
   define: {
     __APP_PACKAGE_VERSION__: JSON.stringify(appVersion),
+    'import.meta.env.VITE_DSA_AUTH_ONLY': JSON.stringify(mode === 'auth' ? 'true' : 'false'),
     __APP_REVISION__: JSON.stringify(appRevision),
     __APP_BUILD_TIME__: JSON.stringify(buildTime),
   },
@@ -247,4 +249,4 @@ export default defineConfig({
       },
     },
   },
-})
+}))

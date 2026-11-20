@@ -38,6 +38,10 @@ _password_hash_salt: Optional[bytes] = None
 _password_hash_stored: Optional[bytes] = None
 _rate_limit: dict[str, Tuple[int, float]] = {}
 _rate_limit_lock = None
+_auth_service = None
+_auth_service_path = None
+_captcha_service = None
+_captcha_service_path = None
 
 
 def _get_lock():
@@ -77,6 +81,10 @@ def _read_admin_auth_enabled(env_path: Path) -> Optional[bool]:
     raw = values.get("ADMIN_AUTH_ENABLED")
     if raw is None:
         return None
+    # New deployments are private by default; an explicit false remains the
+    # compatibility escape hatch for local-only/API-only installations.
+    if not str(raw).strip():
+        return True
     return str(raw).strip().lower() in ("true", "1", "yes")
 
 
@@ -112,10 +120,12 @@ def _is_auth_enabled_from_env() -> bool:
     if from_env:
         return from_env in ("true", "1", "yes")
 
-    default_file = _read_admin_auth_enabled(
+    # Authentication must precede the main page on a fresh deployment. Only an
+    # explicit ADMIN_AUTH_ENABLED=false disables it, preserving existing installs.
+    explicit_disable = _read_admin_auth_enabled(
         Path(__file__).resolve().parent.parent / ".env"
     )
-    return bool(default_file)
+    return explicit_disable is not False
 
 
 def rotate_session_secret() -> bool:
@@ -228,9 +238,11 @@ def _load_credential_from_file() -> bool:
 
 def refresh_auth_state() -> None:
     """Reload auth-related state from disk and env."""
-    global _auth_enabled, _session_secret
+    global _auth_enabled, _session_secret, _auth_service, _captcha_service
     _auth_enabled = None
     _session_secret = None
+    _auth_service = None
+    _captcha_service = None
     _load_credential_from_file()
 
 
@@ -244,8 +256,65 @@ def is_auth_enabled() -> bool:
 
 
 def has_stored_password() -> bool:
-    """Return whether a valid stored password hash exists on disk."""
-    return _load_credential_from_file()
+    """Return whether a legacy credential or a superadmin account exists."""
+    if _load_credential_from_file():
+        return True
+    return any(user.role == "superadmin" for user in get_auth_service().list_users())
+
+
+def get_auth_service():
+    """Return the process-local account store bound to the configured data dir."""
+    global _auth_service, _auth_service_path
+    data_dir = _get_data_dir()
+    if _auth_service is None or _auth_service_path != data_dir:
+        from src.services.auth_service import AuthService
+
+        _auth_service = AuthService(data_dir / "auth_accounts.db")
+        _auth_service_path = data_dir
+    return _auth_service
+
+
+def get_captcha_service():
+    global _captcha_service, _captcha_service_path
+    data_dir = _get_data_dir()
+    if _captcha_service is None or _captcha_service_path != data_dir:
+        from src.services.captcha_service import CaptchaService
+
+        _captcha_service = CaptchaService(data_dir / "auth_accounts.db")
+        _captcha_service_path = data_dir
+    return _captcha_service
+
+
+def migrate_legacy_admin():
+    """Import the old password once; an existing account is never overwritten."""
+    if not _load_credential_from_file():
+        return get_auth_service().list_users()[0] if get_auth_service().list_users() else None
+    return get_auth_service().import_superadmin(
+        "admin", _password_hash_salt.hex(), _password_hash_stored.hex()
+    )
+
+
+def authenticate_user(username: str, password: str):
+    return get_auth_service().authenticate(username, password)
+
+
+def create_user_session(user_id: str) -> str:
+    hours = int(os.getenv("ADMIN_SESSION_MAX_AGE_HOURS", str(SESSION_MAX_AGE_HOURS_DEFAULT)))
+    return get_auth_service().create_session(user_id, ttl_hours=hours).token
+
+
+def get_current_user(token: str):
+    """Resolve a cookie to a live user; old identity-less tokens fail closed."""
+    return get_auth_service().get_principal(token)
+
+
+def verify_session(value: str) -> bool:
+    """Compatibility wrapper for callers that only need an authentication check."""
+    return get_current_user(value) is not None
+
+
+def revoke_user_session(token: str) -> None:
+    get_auth_service().revoke_session(token)
 
 
 def verify_stored_password(password: str) -> bool:
@@ -313,6 +382,9 @@ def set_initial_password(password: str) -> Optional[str]:
         tmp_path.chmod(0o600)
         tmp_path.replace(cred_path)
         _load_credential_from_file()
+        # Preserve the legacy file for rollback, then establish the sole
+        # superadmin in the account store used by all new authentication.
+        migrate_legacy_admin()
         return None
     except OSError as e:
         logger.error("Failed to write credential file: %s", e)
@@ -323,7 +395,10 @@ def verify_password(password: str) -> bool:
     """Verify password against stored credential. Constant-time where applicable."""
     if not is_auth_enabled():
         return True
-    return verify_stored_password(password)
+    admin = next((user for user in get_auth_service().list_users() if user.role == "superadmin"), None)
+    if admin is None:
+        return verify_stored_password(password)
+    return authenticate_user(admin.username, password) is not None
 
 
 def change_password(current: str, new: str) -> Optional[str]:
@@ -335,76 +410,30 @@ def change_password(current: str, new: str) -> Optional[str]:
     if not is_password_set():
         return "尚未设置密码"
 
-    if not current or not current.strip():
-        return "请输入当前密码"
-    if not _verify_password_hash(current, _password_hash_salt, _password_hash_stored):
-        return "当前密码错误"
-
-    err = _validate_password(new)
-    if err:
-        return err
-
-    cred_path = _get_credential_path()
-    salt = secrets.token_bytes(32)
-    derived = hashlib.pbkdf2_hmac(
-        "sha256",
-        new.encode("utf-8"),
-        salt=salt,
-        iterations=PBKDF2_ITERATIONS,
-    )
-    salt_b64 = base64.standard_b64encode(salt).decode("ascii")
-    hash_b64 = base64.standard_b64encode(derived).decode("ascii")
-    content = f"{salt_b64}:{hash_b64}"
-
+    admin = next((user for user in get_auth_service().list_users() if user.role == "superadmin"), None)
+    if admin is None:
+        return "尚未设置密码"
     try:
-        tmp_path = cred_path.with_suffix(".tmp")
-        tmp_path.write_text(content)
-        tmp_path.chmod(0o600)
-        tmp_path.replace(cred_path)
-        # Reload into memory so subsequent verify_password uses new hash
-        _load_credential_from_file()
+        get_auth_service().change_password(admin.id, current, new)
         return None
-    except OSError as e:
-        logger.error("Failed to write credential file: %s", e)
-        return "密码保存失败"
+    except Exception as exc:
+        return str(exc)
 
 
 def create_session() -> str:
-    """Create a signed session payload. Format: nonce.ts.signature."""
-    secret = _get_session_secret()
-    if not secret:
-        return ""
-    nonce = secrets.token_urlsafe(32)
-    ts = str(int(time.time()))
-    payload = f"{nonce}.{ts}"
-    sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
+    """Backward-compatible administrator session for CLI/legacy test callers."""
+    admins = [user for user in get_auth_service().list_users() if user.role == "superadmin"]
+    if not admins:
+        admin = migrate_legacy_admin()
+        if admin is None:
+            return ""
+        admins = [admin]
+    return create_user_session(admins[0].id)
 
 
 def verify_session(value: str) -> bool:
-    """Verify session cookie and check expiry."""
-    secret = _get_session_secret()
-    if not secret or not value:
-        return False
-    parts = value.split(".")
-    if len(parts) != 3:
-        return False
-    nonce, ts_str, sig = parts[0], parts[1], parts[2]
-    payload = f"{nonce}.{ts_str}"
-    expected = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return False
-    try:
-        ts = int(ts_str)
-    except ValueError:
-        return False
-    try:
-        max_age_hours = int(os.getenv("ADMIN_SESSION_MAX_AGE_HOURS", str(SESSION_MAX_AGE_HOURS_DEFAULT)))
-    except ValueError:
-        max_age_hours = SESSION_MAX_AGE_HOURS_DEFAULT
-    if time.time() - ts > max_age_hours * 3600:
-        return False
-    return True
+    """Validate a revocable, user-bound opaque session token."""
+    return get_current_user(value) is not None
 
 
 def get_client_ip(request) -> str:
@@ -462,40 +491,20 @@ def clear_rate_limit(ip: str) -> None:
 
 
 def overwrite_password(new_password: str) -> Optional[str]:
-    """
-    Overwrite stored password without verifying current. For CLI reset only.
-    Returns error message or None on success.
-    """
+    """CLI-only reset for the sole superadmin; web users use admin management."""
     if not is_auth_enabled():
         return "认证功能未启用"
-    err = _validate_password(new_password)
-    if err:
-        return err
-
-    data_dir = _get_data_dir()
-    data_dir.mkdir(parents=True, exist_ok=True)
-    cred_path = _get_credential_path()
-
-    salt = secrets.token_bytes(32)
-    derived = hashlib.pbkdf2_hmac(
-        "sha256",
-        new_password.encode("utf-8"),
-        salt=salt,
-        iterations=PBKDF2_ITERATIONS,
-    )
-    salt_b64 = base64.standard_b64encode(salt).decode("ascii")
-    hash_b64 = base64.standard_b64encode(derived).decode("ascii")
-    content = f"{salt_b64}:{hash_b64}"
-
+    if len(new_password or "") < MIN_PASSWORD_LEN:
+        return f"密码至少 {MIN_PASSWORD_LEN} 位"
     try:
-        tmp_path = cred_path.with_suffix(".tmp")
-        tmp_path.write_text(content)
-        tmp_path.chmod(0o600)
-        tmp_path.replace(cred_path)
-        _load_credential_from_file()
+        admins = [user for user in get_auth_service().list_users() if user.role == "superadmin"]
+        if not admins:
+            get_auth_service().ensure_superadmin("admin", new_password)
+        else:
+            get_auth_service().reset_password(admins[0].id, admins[0].id, new_password)
         return None
-    except OSError as e:
-        logger.error("Failed to write credential file: %s", e)
+    except Exception as exc:
+        logger.error("Failed to reset superadmin password: %s", type(exc).__name__)
         return "密码保存失败"
 
 

@@ -17,6 +17,8 @@ services:
       dockerfile: update_version/Dockerfile
     image: dsa-update-version:latest
     container_name: dsa-v2
+    # 主应用首次启动负责生成密码哈希/会话密钥，扩展端只读复用。
+    # 分开启动时先执行主应用 compose up -d server，再启动本服务。
     restart: unless-stopped
 
     # 与主应用共用同一份根目录 .env：LLM key、数据源 key 等都在里面。
@@ -33,10 +35,9 @@ services:
       # 主项目模块按仓库根写路径，不看 update_version 的目录约定：
       #   - DatabaseManager（PortfolioService / llm usage）用 DATABASE_PATH，
       #     根 .env 里是 ./data/stock_analysis.db → 容器内 /app/data/stock_analysis.db
-      #   - llm usage HMAC 密钥也在 DATABASE_PATH 同目录
-      # 不挂载时组合账户/交易/用量统计只写容器层，docker compose up --build
-      # 重建即全部丢失（实测 P0 账户与自选股重建后归零）。
-      - ./data/main:/app/data
+      # 主项目数据库、密码哈希与会话密钥共用主应用的 data 卷；认证文件只读，
+      # 登录/改密/注销只在主应用写入。扩展自己的 v2/history 数据库仍在上面独立卷。
+      - ../data:/app/data:ro
       # ETF 轮动报告落盘 /app/reports，/etf-rotation/history 从这里读。
       - ./reports:/app/reports
       - ./logs:/app/logs
@@ -54,6 +55,10 @@ services:
       # 根 .env 的 DATABASE_PATH=./data/... 是相对路径，容器里相对 /app 解析，
       # 正好落在下面挂载的 /app/data 上；这里显式写死是为了不随 .env 漂移。
       - DATABASE_PATH=/app/data/stock_analysis.db
+      # 跨端口共享主应用登录：浏览器只访问 8002，Cookie 与业务请求保持同源。
+      - DSA_AUTH_SERVICE_URL=http://host.docker.internal:${API_PORT:-8000}
+      - DSA_AUTH_UI_URL=${DSA_AUTH_UI_URL:-}
+      # 认证默认开启；根 .env 的显式 false 不再被 Compose 插值覆盖。
       # 端口注意：下面 ports 的 ${V4_PORT:-8002} 属于 compose 变量插值，只读取
       # shell 环境变量或与本文件同目录的 .env —— 根目录 .env 不参与插值。
       # 改端口：V4_PORT=9002 docker compose -f ./update_version/docker-compose.yml up -d

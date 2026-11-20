@@ -51,6 +51,18 @@ import EtfRotationView from './components/EtfRotationView.vue'
 import PortfolioP0View from './components/PortfolioP0View.vue'
 import WebIntentView from './components/WebIntentView.vue'
 import SettingsView from './components/SettingsView.vue'
+import AccountMenu from './components/AccountMenu.vue'
+import { onMounted, onBeforeUnmount } from 'vue'
+
+onMounted(() => {
+  window.addEventListener('dsa-open-account-settings', openAccountSettings)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('dsa-open-account-settings', openAccountSettings)
+})
+function openAccountSettings() {
+  setViewMode('settings')
+}
 
 const WEEK_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 
@@ -179,7 +191,8 @@ const textSecondary = 'var(--text-secondary)'
     <div :data-theme="isDark ? 'dark' : 'light'" :style="`min-height: 100vh; background: ${bodyBg}; transition: background 0.3s`">
     <div style="max-width: 1200px; margin: 0 auto; padding: 32px clamp(16px, 4vw, 32px)">
       <!-- 标题 + 暗色切换 -->
-      <header style="text-align: center; margin-bottom: 28px">
+      <header class="app-header" style="margin-bottom: 28px">
+        <div class="app-account"><AccountMenu /></div>
         <div style="display: flex; justify-content: center; align-items: center; gap: 12px">
           <h1 :style="`margin: 0; font-size: 28px; color: ${textPrimary}`">
             📈 四榜交集分析
@@ -221,7 +234,6 @@ const textSecondary = 'var(--text-secondary)'
       </header>
 
       <!-- 导航标签 -->
-      <!-- ★ 用户反馈：16 个标签一行放不下 → bar 型 + CSS flex-wrap 自动两行换行 -->
       <n-tabs
         :value="viewMode"
         @update:value="setViewMode($event as ViewMode)"
@@ -496,6 +508,12 @@ const textSecondary = 'var(--text-secondary)'
     </div>
   </n-config-provider>
 </template>
+
+<style scoped>
+.app-header { position: relative; text-align: center; }
+.app-account { position: absolute; top: 0; right: 0; z-index: 20; }
+@media (max-width: 640px) { .app-header { padding-top: 48px; } }
+</style>
 
 <style scoped>
 header h1 { letter-spacing: 0.5px; }

@@ -12,7 +12,7 @@ API 依赖注入模块
 
 from typing import Generator
 
-from fastapi import Request
+from fastapi import Request, HTTPException
 from sqlalchemy.orm import Session
 
 from src.storage import DatabaseManager
@@ -20,6 +20,18 @@ from src.config import get_config, Config
 from src.services.system_config_service import SystemConfigService
 from src.services.runtime_scheduler import RuntimeSchedulerService
 from src.services.agent_chat_session_service import AgentChatSessionService
+
+
+def require_superadmin(request: Request):
+    """Resolve the authenticated principal and allow only the sole superadmin."""
+    from src.auth import COOKIE_NAME, get_current_user
+
+    principal = get_current_user(request.cookies.get(COOKIE_NAME, ""))
+    if principal is None:
+        raise HTTPException(status_code=401, detail={"error": "unauthorized", "message": "请先登录"})
+    if principal.role != "superadmin":
+        raise HTTPException(status_code=403, detail={"error": "forbidden", "message": "仅超级管理员可执行此操作"})
+    return principal
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -26,6 +26,7 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+/apps/dsa-web/dist-auth/
 downloads/
 eggs/
 .eggs/

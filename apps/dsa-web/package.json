@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:auth": "tsc -b && vite build --mode auth --outDir dist-auth --emptyOutDir",
     "lint": "eslint .",
     "test": "vitest run",
     "test:smoke": "playwright test",
