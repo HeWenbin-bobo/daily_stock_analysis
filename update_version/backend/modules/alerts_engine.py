@@ -175,6 +175,10 @@ def create_rule(
         raise ValueError(
             f"symbol_filter 必须是逗号分隔的字符串，got {type(symbol_filter).__name__}"
         )
+    # ★ 探索期修复(500)：name 直接进 SQLite 绑定参数，list/dict 会抛
+    #   ProgrammingError("type 'list' is not supported")。端点只 except ValueError → 500。
+    if name is not None and not isinstance(name, str):
+        raise ValueError(f"name 必须是字符串，got {type(name).__name__}")
     # ★ v2 迭代2 CRITICAL 回归修复：入库前校验 params 数值字段（非法值如 multiplier="abc" 直接拒绝）
     validate_rule_params(rule_type, params)
     # ★ 探索期修复(异动规则静默失效)：`params=None` 旧实现写成 JSON 字面量
@@ -391,6 +395,22 @@ def list_triggers(
 _WATCHLIST_DB_MOD = None
 
 
+def _fetch_watchlist_scoped(mod, user_id: str) -> List[Dict[str, Any]]:
+    """按用户收窄调用 get_watchlist，不支持 user_id 时 fail-closed 返回空。"""
+    import inspect
+    try:
+        sig_params = set(inspect.signature(mod.get_watchlist).parameters.keys())
+    except (TypeError, ValueError):
+        sig_params = set()
+    if "user_id" in sig_params:
+        return mod.get_watchlist(user_id=user_id)
+    logger.warning(
+        "get_watchlist lacks user_id support; cannot scope to user %s, skipping",
+        user_id,
+    )
+    return []  # fail-closed：不返回跨用户数据
+
+
 def _get_watchlist_symbols(user_id: str) -> List[str]:
     """取用户的自选股代码列表"""
     global _WATCHLIST_DB_MOD
@@ -399,7 +419,11 @@ def _get_watchlist_symbols(user_id: str) -> List[str]:
     #   优先用 v2 自己的 db.history（update_version/db/history.py），再退 v1。
     if _WATCHLIST_DB_MOD is not None:
         try:
-            items = _WATCHLIST_DB_MOD.get_watchlist()
+            # ★ 探索期修复(用户隔离)：get_watchlist 需要 user_id 参数收窄到本人，
+            #   否则无 symbol_filter 的规则扫描的是 '' 桶（旧数据）而非用户自选股。
+            #   ★ 安全审查修复：不支持 user_id 时 fail-closed（返回空），不 fallback
+            #     到无过滤全表（避免跨用户数据泄漏）。
+            items = _fetch_watchlist_scoped(_WATCHLIST_DB_MOD, user_id)
             return [it["code"] for it in items if it.get("code")]
         except Exception as e:
             logger.warning("_get_watchlist_symbols cached mod failed: %s", e)
@@ -417,7 +441,7 @@ def _get_watchlist_symbols(user_id: str) -> List[str]:
             spec.loader.exec_module(mod)
             if hasattr(mod, "get_watchlist"):
                 _WATCHLIST_DB_MOD = mod
-                items = mod.get_watchlist()
+                items = _fetch_watchlist_scoped(mod, user_id)
                 return [it["code"] for it in items if it.get("code")]
         except Exception as e:
             logger.warning("_get_watchlist_symbols via %s failed: %s", path, e)

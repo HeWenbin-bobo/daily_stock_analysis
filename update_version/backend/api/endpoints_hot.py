@@ -204,10 +204,16 @@ def analyze_single(payload: dict):
             # ★ Round 19 修复(M10)：统一用 asyncio.run() 委托线程执行，
             #   自动创建/关闭 loop（协程抛异常也会正确清理），避免手动 new_event_loop 泄漏
             #   + 旧的 except RuntimeError 分支在 new_event_loop 下永远不会命中（死代码）
+            # ★ 探索期修复(超时装饰)：with ThreadPoolExecutor 退出时调 shutdown(wait=True)
+            #   → fut.result(timeout) 超时后仍 join 工作线程，端点实际没有释放。
+            #   拆成显式 create + shutdown(wait=False)，超时真正返回。
             import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as ex:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
                 fut = ex.submit(lambda: asyncio.run(analyze_single_stock(req)))
                 resp = fut.result(timeout=max(900.0, float(llm_timeout) * 7))
+            finally:
+                ex.shutdown(wait=False)
             if hasattr(resp, "model_dump"):
                 result = resp.model_dump()
             elif hasattr(resp, "dict"):
@@ -482,7 +488,7 @@ def hot_analysis_compare(payload: dict, request: Request = None):
 
 
 @router.post("/hot-analysis/pdf-report")
-async def hot_analysis_pdf_report(payload: dict = {}):
+async def hot_analysis_pdf_report(payload: dict = {}, request: Request = None):
     """生成 PDF 分析报告（run_id 可选；默认最新一次分析）。
 
     复用主项目 _generate_pdf（reportlab + 中文字体注册），但数据取自 v2 历史库。
@@ -494,9 +500,11 @@ async def hot_analysis_pdf_report(payload: dict = {}):
             run_id = int(run_id)
         except (TypeError, ValueError):
             raise HTTPException(400, "run_id 必须是整数")
-        run = db_history.get_analysis_run(run_id)
+        run = db_history.get_analysis_run(run_id, user_id=_owner_scope_or_none(request))
     else:
-        items, _total = db_history.get_analysis_history(page=1, page_size=1)
+        items, _total = db_history.get_analysis_history(
+            page=1, page_size=1, user_id=_owner_scope_or_none(request)
+        )
         run = items[0] if items else None
     if not run:
         return {"status": "error", "error": "没有可用的分析记录"}

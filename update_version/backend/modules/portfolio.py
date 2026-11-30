@@ -135,7 +135,11 @@ def list_holdings(user_id: str) -> List[Dict[str, Any]]:
                 continue
             avg_cost = p["total_cost"] / p["quantity"]
             quote = quotes_map.get(sym) or {}
-            last_price = quote.get("price", avg_cost)
+            raw_price = quote.get("price")
+            # ★ 探索期修复(行情缺失时估值失真)：无行情时按成本价估值，但标记 price_stale；
+            #   price=None（key 存在但值为 None）会 crash TypeError，必须显式排除。
+            price_stale = raw_price is None or not isinstance(raw_price, (int, float)) or raw_price <= 0
+            last_price = avg_cost if price_stale else raw_price
             market_value = p["quantity"] * last_price
             pnl = market_value - p["total_cost"]
             pnl_pct = (pnl / p["total_cost"]) * 100 if p["total_cost"] > 0 else 0
@@ -146,6 +150,7 @@ def list_holdings(user_id: str) -> List[Dict[str, Any]]:
                 "quantity": p["quantity"],
                 "avg_cost": round(avg_cost, 2),
                 "last_price": last_price,
+                "price_stale": price_stale,
                 "market_value": round(market_value, 2),
                 "total_cost": round(p["total_cost"], 2),
                 "pnl": round(pnl, 2),

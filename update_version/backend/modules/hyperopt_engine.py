@@ -245,7 +245,10 @@ def _apply_params(dsl: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]
 # Loss 函数（对照 freqtrade hyperopt_loss/，返回越小越好）
 # ============================================================================
 def _loss_sharpe(metrics: Dict[str, Any]) -> float:
-    return -metrics["sharpe_ratio"] if metrics["sharpe_ratio"] else MAX_LOSS
+    sr = metrics.get("sharpe_ratio")
+    # ★ 探索期修复：sr=0.0（flat/无方差）被 falsy 判成 MAX_LOSS，比负 sharpe 还差。
+    #   TPE 会把稳步亏损的策略排在 flat 前面，完全反了。
+    return -sr if sr is not None else MAX_LOSS
 
 
 def _daily_returns(metrics: Dict[str, Any]) -> List[float]:
@@ -392,12 +395,13 @@ def run_hyperopt(
         # 保存每个 epoch 到 DB（独立连接，供并行 worker 写）
         def _save_epoch(run_id_, epoch_no, params, loss, metrics):
             try:
-                get_conn().execute(
-                    """INSERT INTO hyperopt_epoch (run_id, epoch, params_json, loss, metrics_json, created_at)
-                       VALUES (?,?,?,?,?,?)""",
-                    (run_id_, epoch_no, json.dumps(params, ensure_ascii=False),
-                     loss, json.dumps(metrics, ensure_ascii=False, default=str), time.time()),
-                )
+                with _conn() as c:
+                    c.execute(
+                        """INSERT INTO hyperopt_epoch (run_id, epoch, params_json, loss, metrics_json, created_at)
+                           VALUES (?,?,?,?,?,?)""",
+                        (run_id_, epoch_no, json.dumps(params, ensure_ascii=False),
+                         loss, json.dumps(metrics, ensure_ascii=False, default=str), time.time()),
+                    )
             except Exception as e:
                 logger.warning("save epoch failed: %s", e)
 
@@ -468,10 +472,11 @@ def run_hyperopt(
         except Exception as exc:
             logger.exception("hyperopt run %s failed after search: %s", run_id, exc)
             try:
-                get_conn().execute(
-                    "UPDATE hyperopt_run SET status='failed', error_message=?, completed_at=? WHERE id=?",
-                    (f"{type(exc).__name__}: {str(exc)[:400]}", time.time(), run_id),
-                )
+                with _conn() as c:
+                    c.execute(
+                        "UPDATE hyperopt_run SET status='failed', error_message=?, completed_at=? WHERE id=?",
+                        (f"{type(exc).__name__}: {str(exc)[:400]}", time.time(), run_id),
+                    )
             except Exception as inner:
                 logger.warning("hyperopt run %s: failed to mark failed status: %s", run_id, inner)
             raise

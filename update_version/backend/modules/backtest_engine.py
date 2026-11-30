@@ -488,27 +488,24 @@ def _execute_backtest(
     for cond in (dsl.get("entry") or []) + (dsl.get("exit") or []):
         ind = (cond or {}).get("indicator", "")
         period = int((cond or {}).get("period", 0) or 0)
-        if (cond or {}).get("compare_indicator") in ("ma", "ema"):
-            period = int((cond or {}).get("compare_period", 0) or 0)
-        if not ind or period <= 0:
-            continue
-        if ind not in ("ma", "ema", "rsi", "volume_ratio"):
-            ind = (cond or {}).get("compare_indicator", "")
-        # ★ 探索期修复(策略静默不交易)：上面预计算的 MA 只覆盖固定 8 个周期
-        #   （[5,10,12,14,20,26,30,60]），而 DSL 的 period 允许 1..250。
-        #   按需补算分支此前只写了 ema/rsi/volume_ratio，**唯独漏了 ma** ——
-        #   于是 `ma(period=90)` / `ma(period=120)` 这类合法策略取不到指标，
-        #   `_eval_condition` 恒返回 False，回测"成功"但 0 笔交易，
-        #   hyperopt 也把它当作合法参数组合。实测：ma20/30/60 各 96-108 笔，
-        #   ma90/120 全部 0 笔。
-        if ind == "ma" and f"ma_{period}" not in indicators and len(closes) >= period:
-            indicators[f"ma_{period}"] = _ma(closes, period)
-        elif ind == "ema" and f"ema_{period}" not in indicators and len(closes) >= period:
-            indicators[f"ema_{period}"] = _ema(closes, period)
-        elif ind == "rsi" and f"rsi_{period}" not in indicators and len(closes) >= period + 1:
-            indicators[f"rsi_{period}"] = _rsi(closes, period)
-        elif ind == "volume_ratio" and f"volume_ratio_{period}" not in indicators and len(volumes) >= period:
-            indicators[f"volume_ratio_{period}"] = _volume_ratio(volumes, period)
+        compare_ind = (cond or {}).get("compare_indicator", "")
+        compare_period = int((cond or {}).get("compare_period", 0) or 0)
+        # ★ 探索期修复(ema-vs-ma 0 交易)：compare_indicator 需要单独计算 compare_period
+        #   的序列，不能覆盖 period（否则只算了右侧，左侧 ema_12 永远取不到 → 0 交易）。
+        pairs = [(ind, period)]
+        if compare_ind in ("ma", "ema") and compare_period > 0:
+            pairs.append((compare_ind, compare_period))
+        for _ind, _per in pairs:
+            if not _ind or _per <= 0:
+                continue
+            if _ind == "ma" and f"ma_{_per}" not in indicators and len(closes) >= _per:
+                indicators[f"ma_{_per}"] = _ma(closes, _per)
+            elif _ind == "ema" and f"ema_{_per}" not in indicators and len(closes) >= _per:
+                indicators[f"ema_{_per}"] = _ema(closes, _per)
+            elif _ind == "rsi" and f"rsi_{_per}" not in indicators and len(closes) >= _per + 1:
+                indicators[f"rsi_{_per}"] = _rsi(closes, _per)
+            elif _ind == "volume_ratio" and f"volume_ratio_{_per}" not in indicators and len(volumes) >= _per:
+                indicators[f"volume_ratio_{_per}"] = _volume_ratio(volumes, _per)
 
     # 回测主循环
     cash = initial_capital
@@ -610,12 +607,20 @@ def _execute_backtest(
                     })
 
     # 统计
-    final_value = cash + position * closes[-1]
+    # ★ 探索期修复(年化收益偏差)：days 必须排除 warmup 预热段，
+    #   否则 start_date 场景下分子放大（120 warmup + 120 trading → days=240），
+    #   年化被低估。trading_days 才是真实持仓窗口。
+    # ★ 探索期修复(脏数据收盘价归零)：closes[-1] 可能是 0（停牌/akshare "-"），
+    #   持仓市值被全归零。取最后一个有效收盘价。
+    last_valid_close = next(
+        (c for c in reversed(closes) if c and math.isfinite(c) and c > 0), 0.0
+    )
+    final_value = cash + position * last_valid_close
     # ★ 迭代2 防御：initial_capital<=0 直接报错，避免 total_return_pct 除零
     if not initial_capital or initial_capital <= 0:
         raise ValueError("initial_capital 必须 > 0")
     total_return_pct = (final_value - initial_capital) / initial_capital * 100
-    days = len(kline)
+    days = max(len(kline) - warmup_bars, 1)
     annualized = ((final_value / initial_capital) ** (252 / max(days, 1)) - 1) * 100 if final_value > 0 else 0
 
     # 最大回撤
