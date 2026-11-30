@@ -75,6 +75,7 @@ python scripts/check_ai_assets.py
   - `server.py`：FastAPI 服务入口
   - `apps/dsa-web/`：Web 前端
   - `apps/dsa-desktop/`：Electron 桌面端
+  - `update_version/`：扩展应用（独立 FastAPI :8002 + 独立前端 + 独立镜像/容器）；复用主项目 `src/ api/ data_provider/ bot/ strategies/`，读主应用认证卷、写自己的业务库
   - `.github/workflows/`：CI、发布、每日任务
 - 核心职责：
   - `src/core/`：主流程编排
@@ -127,6 +128,21 @@ npm run build
 cd ../dsa-desktop
 npm install
 npm run build
+```
+
+### update_version 扩展应用
+
+```bash
+# 后端测试必须在**仓库根**执行 —— conftest 靠相对导入 `from src import auth`
+# 解析主项目包，在 update_version/backend 目录内执行会 ModuleNotFoundError。
+python -m pytest update_version/backend/tests/ -q
+
+# 前端（构建产物 dist/ 已入库，改源码后必须重建并提交）
+cd update_version/frontend && npm run build
+
+# 本地 Docker（compose 路径，需根 .env 里的 key）
+docker compose -f ./update_version/docker-compose.yml up -d --build
+curl -s http://localhost:8002/ready
 ```
 
 ### PR / CI 证据
@@ -188,6 +204,13 @@ gh run view <run_id> --log-failed
   - 适用范围：`apps/dsa-desktop/`、`scripts/run-desktop.ps1`、`scripts/build-desktop*.ps1`、`scripts/build-*.sh`、`docs/desktop-package.md`
   - 默认执行：先构建 Web，再构建桌面端
   - 如受平台限制未能完整验证，需要明确说明是否验证了 Web 构建产物、Electron 构建以及 Release 工作流影响。
+
+- update_version 扩展改动：
+  - 适用范围：`update_version/backend/**`、`update_version/frontend/**`、`update_version/Dockerfile`、`update_version/docker-compose.yml`
+  - 后端：在**仓库根**执行 `python -m pytest update_version/backend/tests/ -q`（在子目录内跑会因主项目 `src` 包解析失败而收集报错）
+  - 前端：`cd update_version/frontend && npm run build`（`vue-tsc --noEmit` 含在 build 里）；`dist/` 入库，改源码必须重建并提交
+  - Docker：改动 Dockerfile / compose / entrypoint 时，实际构建一次镜像并验证容器 `healthy` + `/ready` 返回 `db=ok, cron=ok`
+  - 改了后端接口后，用真实容器 curl 一遍受影响端点（`/api/v2/*`），只跑 pytest 覆盖不到容器内的路径/挂载/权限问题
 
 - API / Schema / 认证联动改动：
   - 适用范围：`api/**`、`src/schemas/**`、`src/services/**`、`apps/dsa-web/**`、`apps/dsa-desktop/**`
@@ -315,7 +338,7 @@ CI 通过只能说明自动检查通过，不能替代人工语义收敛，也�
 - **派生值不持久化**：凡是能从其它配置推导出来的东西（如由 base_url 推导的端点路径），运行时推导，绝不入库或写入设置文件——持久化的派生值会在用户改上游配置后变成脏状态。
 - **失败必须可见**：任何异步/流式操作（LLM 对话、分析任务、数据抓取）失败时，错误必须写入日志且对用户可见（API 错误响应 / UI 错误提示）；不允许"请求失败但界面只是空白"或静默吞错。
 - **改完 UI 必须冒烟看真实渲染**：样式继承、文字可见性、布局溢出等问题靠读代码发现不了，须截图 + 视觉检查确认（自动化用 agent-browser 等工具模拟真实操作）。
-- **无内部超时的外部调用必须加硬超时**：上游接口挂起会拖垮整个 fallback 链（实测 akshare 行情接口挂起 197s）。硬超时用 daemon 线程 + `join(timeout)` 模式；`ThreadPoolExecutor` 的 `with` 块退出会 join 挂起线程，超时形同虚设。超时后按失败走下一数据源（fail-soft），成功路径行为不变。
+- **无内部超时的外部调用必须加硬超时**：上游接口挂起会拖垮整个 fallback 链（实测 akshare 行情接口挂起 197s）。硬超时用 daemon 线程 + `join(timeout)` 模式；`ThreadPoolExecutor` 的 `with` 块退出会调 `shutdown(wait=True)` join 挂起线程，超时形同虚设——超时路径必须显式 `create` + `shutdown(wait=False)`。代价是超时后工作线程继续跑到自然结束（有界泄漏），高并发入口应再加信号量限流。
 - 用户报"无响应/空结果"时先复现服务端真实请求，再查前端显示链路——两边都可能吞错误。
 - **多用户鉴权：会话是唯一身份来源**。启用认证后，`request.state.current_user` 由可撤销会话解析而来，`X-User-Id`、payload 的 `user_id`、前端存的 `userId` 都只是「申请人」，不能作为身份。写接口一律 `_owner_scope_user_id()`，读接口一律 `_read_scope_user_id()`；显式声明他人身份返回 403（超管可跨用户），不得静默改写成自己、也不得静默放行。
 - **列表接口的默认值就是全部数据**：分页/过滤参数缺省时最容易泄露他人数据。新增读接口时先问「不传过滤条件会返回谁的记录」，并在会话态强制收窄。
@@ -328,6 +351,12 @@ CI 通过只能说明自动检查通过，不能替代人工语义收敛，也�
 - **对已登录用户，payload 里的真实 `user_id` 不是伪造**：收紧鉴权时若只认会话、拒绝一切 payload 身份，会把正常 UI 请求打成 403。判断标准是「payload 身份 == 会话身份」而非「payload 是否携带身份」。
 - **按 id 直读的端点先问「有没有归属校验」**：`/x/{id}`、`/x/{id}/sub`、`POST .../run`/`cancel`/`compare` 这类按标识符取资源的接口，是横向越权高发区。读 → `_read_scope_user_id` 或 `_check_resource_owner`；写/删/触发 → `_owner_scope_user_id` 或 `_check_resource_owner`；资源是随机 id（如任务 token）也要校验，因为 id 可能经日志/SSE/截图泄漏。不匹配返回 404 而非 403，不泄露存在性。
 - **`if user_id:` 是 falsy 陷阱**：`user_id=""`（`''` 遗留桶/本地模式的合法归属）会被当「不过滤」跳过 WHERE，读到全表。收窄判断一律 `if user_id is not None:`——`None`=内部/超管全表，`""`=`''` 桶，其余=该用户。
+- **数值指标的 falsy 判断同样是陷阱**：`sharpe_ratio`、收益率、相关系数这类以 0 为合法值的指标，`-x if x else MAX` 会把「0.0」当成「缺失」——实测 sharpe=0（无波动策略）被判成最差 loss，TPE 因此优先挑稳步亏损的参数。判「有没有值」一律 `is not None`，只有真正缺失（`None`/`NaN`）才走兜底分支。
+- **修归属校验要覆盖同一端点的每一个分支**：给 `run_id` 加了 `user_id` 过滤，但「不传 run_id → 取最新一条」的分支漏了，一样是 IDOR。按 id 直读的端点通常有「带 id」与「默认取最新/列表第一条」两条路径，两条都要收窄。
+- **降级/兼容回落必须 fail-closed**：为兼容旧签名而 `except TypeError: 退回无过滤调用` 是安全漏洞——真实 bug 抛的 TypeError 也会走进该分支，静默拿到全表。正确做法是先 `inspect.signature` 判断是否支持参数，不支持时返回空（记 warning），而不是返回全量。
+- **回测/绩效指标要扣掉预热段**：K 线预热（warmup）只喂指标不交易，`days = len(kline)` 把预热段算进持有期会让年化收益被系统性低估（实测 120 预热 + 120 交易时 22% 被报成 10%）。年金化、日均、换手这类按时间归一化的指标一律用「实际交易天数」。
+- **脏价格要跳过而非归零**：停牌/数据源解析失败会给出 `close = 0`，用它做持仓估值会把市值归零（100% 亏损假象）、做除法会 ZeroDivisionError。取「最后一个有效价格」（`reversed()` 找首个有限正值），估值失败时标记 `price_stale` 而非假装按成本价精确计算。
+- **多指标条件要算全两侧**：`ema(12) vs ma(20)` 这类双指标 DSL，若补算循环用 `period = compare_period` 覆盖了左值周期，左侧序列永远不存在，策略"回测成功"但 0 笔交易、hyperopt 还把它当合法参数。修复要同时计算 `(indicator, period)` 与 `(compare_indicator, compare_period)` 两组。
 - **审计身份也必须认会话**：`audit.record(user_id=...)` 若取可伪造的 `payload.user_id`，操作会张冠李戴、审计失去追责意义。审计字段同业务字段一样走会话身份（`_actor_of`，会话优先、本地模式回落 payload）。
 - **临时验收账号/数据必须可回收**：用独立用户名前缀（如 `qa_`）创建，验证后停用/删除；令牌写入临时文件后立刻清理，绝不打印、入库或留在容器里。
 - **防护强度看攻击面，不是越严越好**：SSRF / 限流 / 校验这类护栏，先问两个问题——谁能触发（普通用户 vs 超管）？有没有合法的本地/内网用途（本地代理、自建服务）？例如 LLM `base_url` 只拦云元数据/CGNAT/保留段即可，封整个私网会打断 `127.0.0.1:15721` 这类文档支持的本地代理；webhook 则因为任何登录用户都能建渠道、必须封全部私网。同一类护栏在不同入口的粒度不一样，不要套同一个判定函数。
@@ -345,6 +374,8 @@ CI 通过只能说明自动检查通过，不能替代人工语义收敛，也�
 - 阶段性改造（跨多轮、涉及部署与权限）完成后，在 `docs/` 下写一份进度文档，并在 `docs/INDEX.md` 登记；至少包含：范围、架构要点、修复清单、验收证据、**已知边界**、回滚方式。
 - 验收证据必须写清样本与条件（测试数量、容器端口、外部服务名），不写「已充分测试」这类无法复核的表述。
 - 已知边界要明确区分「没做」与「做了但没验证成功路径」。
+- **测试结果必须在报告前重新确认**：`pytest ... | tail -3` 这类管道只取尾部时，如果日志里有告警/降级输出，汇总行可能被挤掉；要看到 `=== N passed ===` 行才算数，拿不到就重跑并 `grep -E "passed|failed"`。
+- **一次性状态的归档**：被取代的过程文档（如已完结的 loop 状态、旧轮次记录）移入 `docs/` 保留历史，不要留在代码目录（如 `update_version/`）里让人误以为是活的配置。
 
 ## 12. 探索模式（用户说"进入探索模式"即自动执行）
 

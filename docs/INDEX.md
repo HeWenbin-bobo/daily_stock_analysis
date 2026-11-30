@@ -66,6 +66,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [部署指南](DEPLOY.md) | 服务器部署、Docker、systemd、Supervisor 等部署方式 |
+| [项目进度：扩展应用完整测试 + Docker 部署 + 缺陷修复 2026-11-22](project-progress-2026-11-22.md) | 两轮审查（code-reviewer + security-reviewer）修复 11 项：PDF IDOR（含默认分支）、ema-vs-ma 永不触发、sharpe=0 判最差、hyperopt fd 泄漏、年化含预热段、脏价格归零持仓、portfolio None price、超时形同虚设、watchlist 丢 user_id、fail-open 回落；1131 + 8507 测试通过、Docker healthy E2E、文件整理清单与回滚方式 |
 | [项目进度：多用户登录 + Docker 部署 + 安全加固收官 2026-11-20](project-progress-2026-11-20.md) | 上游同步 29 提交、多用户认证、SSRF 加固、用户隔离、5-20 轮探索修复；1131 测试通过、46 条 CHANGELOG；含验证情况、未验证项、风险点与回滚方式 |
 | [多用户登录与 Docker 部署进展](multiuser-docker-progress.md) | 本次改造的范围、验收证据、已知边界与回滚方式 |
 | [项目进度：扩展应用安全加固与隔离收尾 2026-11-19](project-progress-2026-11-19.md) | 第 17-20 轮探索：14 项修复（用户隔离收尾 8、SSRF 三层缺口 2、输入护栏 2、资源/审计 2），1131 测试通过、容器/宿主 md5 DIFF=0、容器内跨用户 E2E 验证；含已知边界与回滚方式 |

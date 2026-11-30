@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [安全] PDF 分析报告端点横向越权（两条路径都修）：`POST /hot-analysis/pdf-report` 此前完全没有 `request` 参数，按 `run_id` 直读全表——枚举 id 即可导出他人分析（含持仓、评分、LLM 原文）的 PDF；补归属收窄时又发现「不传 run_id 取最新一条」的分支同样未收窄。现两条路径都按会话归属过滤。
+- [修复] 双指标策略永不交易：`ema(12) vs ma(20)` 这类 DSL 的按需补算循环用 `compare_period` 覆盖了左侧 `period`，左侧序列从未生成，回测"成功"但 0 笔交易、hyperopt 还把它当作合法参数组合。现在两组指标都算。
+- [修复] hyperopt 把 `sharpe=0.0` 判成最差参数：`-metrics["sharpe"] if metrics["sharpe"] else MAX_LOSS` 把无波动的 flat 策略（合法结果）当成缺失值，TPE 因此优先挑稳步亏损的参数。改为 `is not None` 判断。
+- [修复] hyperopt 每个 epoch 泄漏 2 个 fd：`_save_epoch` 和失败状态更新直接用 `get_conn().execute()`，连接引用消失不释放文件句柄（实测容器内需 GC 才回收）。改为 `with _conn()`，与模块其余路径一致。
+- [修复] 带起始日期的回测年化收益被系统性低估：`days = len(kline)` 把不交易的预热段（最多 120 根）算进持有期，120 预热 + 120 交易的真实 22% 年化被报成 10%。改用实际交易天数。
+- [修复] 末根 K 线价格异常时持仓市值归零：停牌或数据源解析失败会给出 `close=0`，`position * closes[-1]` 让未平仓的整笔持仓显示约 -100% 亏损，与同一条记录中的成交明细自相矛盾。改为取最后一个有效收盘价。
+- [修复] 行情拉取失败时持仓估值无标记且可能崩溃：`quote.get("price", avg_cost)` 在 key 存在但值为 `None` 时返回 None，`quantity * None` 抛 TypeError → 500；无行情时按成本价估值也会让风险预警基于虚构价格计算。现在显式判空并透传 `price_stale`。
+- [修复] `analyze-single` 的硬超时从未生效：`with ThreadPoolExecutor()` 退出时调用 `shutdown(wait=True)`，`fut.result(timeout)` 抛超时后仍会 join 工作线程直到分析自然结束。改为显式创建 + `shutdown(wait=False)`；代价是超时线程继续跑到结束（有界泄漏，已在 AGENTS.md 记录）。
+- [修复] 异动规则的自选股扫描不按用户收窄：`_get_watchlist_symbols(user_id)` 收下参数却从不传给 `get_watchlist()`，默认落到 `''` 遗留桶——登录用户的规则几乎总是扫不到任何股票，若 `''` 桶有数据则会监控别人的自选股。
+- [修复] `create_rule` 的 `name` 未做类型校验：`name=[1]` / `{"a":1}` 会流入 SQLite 绑定参数抛 `ProgrammingError`，端点只 `except ValueError` → 500。与已修的 `symbol_filter` 对齐为 400。
+- [修复] 兼容性回落改 fail-closed：为兼容旧版 `get_watchlist` 签名而写的 `except TypeError: 退回无过滤调用` 会把旧库里的内部 TypeError 也吞掉并返回全量自选股。改为 `inspect.signature` 判断参数支持，不支持时返回空并记 warning。
+- [chore] 仓库整理：累积的探针/测试残留库（`_probe_new.db`、`_probe_wal.db`、`test_cron*.db`、`v2_dev_e2e.db`）与 Windows 笔误空目录 `main;C` 清理；已完结的 `update_version/LOOP_STATE.md` 归档到 `docs/update-version-loop-state-2026-09-04.md`；`update_version/frontend/dist/` 索引与磁盘对齐。
 - [安全] 用户隔离的写/删/触发端点收尾：上一轮只改了读侧，这批端点仍按 id 直读、无归属校验——`POST /hot-analysis/compare`（已知他人 run_id 即可读其完整分析）、`DELETE /hot-analysis/history/{run_id}`（可删他人历史）、`POST /hot-analysis/scheduled-tasks/{id}/run` 与 `POST /cron/trigger/{job_id}`（可触发他人任务、消耗对方 LLM 额度）、`DELETE /hot-analysis/scheduled-tasks/{id}`（可删他人任务）。现全部按会话归属收窄，无会话的本地模式行为不变；`get_analysis_run`/`delete_analysis_run`/`get_scheduled_task`/`delete_scheduled_task` 增加可选 `user_id`（`None`=内部不收窄）。
 - [修复] 分析历史写入丢归属：`save_analysis_run` 的两个调用点（同步 `/hot-analysis/run`、异步 watcher）都不传 `user_id`，登录用户跑的分析落进 `''` 共享桶、本人历史查不到。现同步路径传会话身份，异步路径随 watcher 携带。
 - [修复] 模拟下单非数值输入返回 500：`quantity=[100]`/`price="abc"` 时数值比较抛 TypeError，端点只捕获 ValueError 导致 500。新增统一数值归一（list/dict/NaN/inf/不可解析 → 400；quantity 必须为整数股数；数字字符串接受），与组合持仓的 `_coerce_float` 护栏对齐。
