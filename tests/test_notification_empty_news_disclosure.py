@@ -439,7 +439,7 @@ class PipelineCountSemanticsTestCase(unittest.TestCase):
     def test_count_set_to_zero_once_search_is_attempted(self):
         """检索一旦发起就置 0，不能等到拿到结果对象才赋值。"""
         src = self._read_pipeline_source()
-        idx = src.index("开始多维度情报搜索")
+        idx = src.index("starting multi-dimensional intelligence search")
         window = src[idx : idx + 600]
 
         self.assertIn("news_result_count = 0", window)
@@ -457,7 +457,7 @@ class PipelineCountSemanticsTestCase(unittest.TestCase):
         src/agent/news_evidence.py 的证据作用域收集。
         """
         src = self._read_pipeline_source()
-        idx = src.index("Agent 模式: 新闻情报已保存")
+        idx = src.index("Agent mode: saved ")
         window = src[max(0, idx - 1200) : idx]
         # 只看代码：解释这条约束的注释本身就含有该标识符。
         code_only = "\n".join(
@@ -702,8 +702,8 @@ class NewsEvidenceSourcesTestCase(unittest.TestCase):
         """零命中时 format_intel_report 仍吐占位文本，绝不能被当成证据。
 
         这是真实反例（review OR-COR-8f4c2d1b）：`format_intel_report()` 即使所有
-        维度都失败，也会输出「【XX 情报搜索结果】」标题和每个维度的「未找到相关
-        信息」，整段永远非空。曾经的实现把整段 news_context 传进判定函数，于是
+        维度都失败，也会输出「【XX 情报搜索结果】」标题和每个维度的失败提示，
+        整段永远非空。曾经的实现把整段 news_context 传进判定函数，于是
         「搜了但一条没拿到」被翻成「有证据」，恰好吞掉本 PR 要补的那条披露。
         这里用真实函数产出反例，不用 mock。
         """
@@ -724,7 +724,8 @@ class NewsEvidenceSourcesTestCase(unittest.TestCase):
 
         # 前提：这段占位文本确实非空，否则这条反例就失去意义
         self.assertTrue(placeholder.strip())
-        self.assertIn("未找到相关信息", placeholder)
+        self.assertIn("检索失败", placeholder)
+        self.assertNotIn("未找到相关信息", placeholder)
 
         # 按来源登记：实时 0 条、无社交、无本地资讯池 —— 必须判定为没有证据
         self.assertFalse(news_evidence_present(0, None, None))

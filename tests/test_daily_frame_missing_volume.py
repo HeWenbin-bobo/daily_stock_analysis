@@ -14,10 +14,6 @@ in ``src.config`` (and with it the local ``.env``) into ``os.environ``.
 import pandas as pd
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 from data_provider.base import BaseFetcher
 
 

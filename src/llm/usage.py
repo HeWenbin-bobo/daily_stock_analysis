@@ -35,6 +35,7 @@ _LEGACY_AUDIT_MARKER_NAMES = frozenset(
         "market_phase",
         "daily_market_context",
         "analysis_context_pack",
+        "analysis_memory",
         "quote",
         "news_context",
     }
@@ -834,7 +835,10 @@ def _to_plain(value: Any) -> Dict[str, Any]:
         "prompt_tokens_details",
     ):
         if hasattr(value, key):
-            result[key] = _plain_value(getattr(value, key))
+            raw_attr = getattr(value, key)
+            if type(raw_attr).__module__ == "unittest.mock":
+                continue
+            result[key] = _plain_value(raw_attr)
     return result
 
 
@@ -850,7 +854,8 @@ def _plain_value(value: Any) -> Any:
         if callable(method):
             try:
                 dumped = method()
-                return _plain_value(dumped)
+                if isinstance(dumped, Mapping):
+                    return _plain_value(dumped)
             except Exception:
                 pass
     return str(value)

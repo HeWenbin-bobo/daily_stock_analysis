@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 import unittest
+import json
 import sys
 import os
 import shutil
 import sqlite3
 import tempfile
 import threading
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -26,6 +27,24 @@ from src.services import stock_list_parser as stock_list_parser_module
 from tests.sqlite_helper import sqlite_conn
 
 class TestStorage(unittest.TestCase):
+    def test_safe_json_dumps_preserves_payload_with_non_finite_values(self) -> None:
+        payload = {
+            "行情": {"ratio": float("nan"), "change": 0.0},
+            "history": (float("inf"), {"change": float("-inf")}, 1.25),
+            "literal": "NaN",
+            "day": date(2026, 12, 1),
+        }
+
+        self.assertEqual(
+            json.loads(DatabaseManager._safe_json_dumps(payload)),
+            {
+                "行情": {"ratio": None, "change": 0.0},
+                "history": [None, {"change": None}, 1.25],
+                "literal": "NaN",
+                "day": "2026-12-01",
+            },
+        )
+
 
     @staticmethod
     def _list_sqlite_indexes(db_path: str, table_name: str) -> dict[str, list[str]]:
@@ -73,6 +92,9 @@ class TestStorage(unittest.TestCase):
                         index_columns.append(column_name)
                 unique_indexes[index_name] = index_columns
             return unique_indexes
+
+    def test_legacy_infinite_volume_ratio_is_missing_in_daily_dict(self):
+        self.assertIsNone(StockDaily(volume_ratio=float("inf")).to_dict()["volume_ratio"])
 
     def test_singleton_rebinds_when_different_db_url_requested(self) -> None:
         """Regression (issue #2436): requesting a different db_url must rebind
@@ -1044,6 +1066,25 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(rows[0]["estimated_tokens"], 42)
 
         DatabaseManager.reset_instance()
+
+    def test_conversation_history_breaks_equal_timestamps_by_message_id(self):
+        from src.storage import ConversationMessage
+
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        session_id = "equal-timestamps"
+        timestamp = datetime(2026, 1, 1, 12, 0, 0)
+        with db.session_scope() as session:
+            for role, content in [("user", "q1"), ("assistant", "a1"), ("user", "q2")]:
+                session.add(ConversationMessage(
+                    session_id=session_id, role=role, content=content, created_at=timestamp,
+                ))
+
+        history = db.get_conversation_history(session_id, limit=2)
+        self.assertEqual([m["content"] for m in history], ["a1", "q2"])
+        messages = db.get_conversation_messages(session_id, limit=2)
+        self.assertEqual([m["content"] for m in messages], ["q1", "a1"])
 
     def test_provider_turns_do_not_appear_in_visible_or_web_messages_and_delete_with_session(self):
         DatabaseManager.reset_instance()

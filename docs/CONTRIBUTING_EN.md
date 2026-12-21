@@ -14,6 +14,13 @@ Thank you for your interest in contributing! All kinds of contributions are welc
 2. Create a new Issue using the **Feature Request** template.
 3. Describe your use case and expected behavior in detail.
 
+### Following up on inactive issues
+
+After 30 days without activity, an issue receives a reminder. It can close automatically 14 days later. Update the issue description, reply or edit a comment to keep it active.
+Issues labeled `bug`, `enhancement`, `help wanted`, `good first issue`, `security` or `pinned` are exempt, as are local issues referenced in an open PR title or body. Include a reference such as `Refs #123` in the PR.
+
+Manual runs of **Stale Issues & PRs** preview changes by default. Select `apply_changes` to write them. Daily scheduled runs apply changes automatically.
+
 ## 🔧 Submitting Code
 
 ### Setting Up the Development Environment
@@ -44,6 +51,20 @@ cp .env.example .env
 4. Push the branch: `git push origin feature/your-feature`
 5. Open a Pull Request against `main`.
 
+Use the PR title to describe what changes when it lands. Explain who benefits, which entry points are affected and how you verified the result. Include screenshots for visible Web, desktop or report changes. GitHub generates release notes from merged PR titles and labels. Maintainers confirm the category and archive the release, so contributors can skip editing `docs/CHANGELOG.md`.
+
+### AI Assistance & Human Review Policy
+
+Following mainstream open-source practices (such as Ghostty, LLVM, curl, and the Rust ecosystem), this project takes a **"welcome assistance, require human ownership, keep friction low"** approach:
+
+- **Human review & ownership are required**: AI-assisted coding and test drafting are welcome, but the human submitter must **read and understand every line of the `git diff`**, verify key behavior, be able to explain the changes without AI, and take full responsibility for correctness and follow-up maintenance.
+- **No unnecessary bureaucracy for genuine contributors**: We do not require lengthy AI questionnaires, special commit trailers (please do not add AI `Co-Authored-By` trailers), or rigid prose-checking CI gates—simply complete the brief AI disclosure and human-review checkbox in the PR template.
+- **PRs that may be closed directly without deep review**:
+  1. Unreviewed autonomous AI PRs, or drive-by bots/agents batch-opening PRs across open issues;
+  2. Commercial/promotional PRs, links with marketing tracking parameters (e.g. `utm_*`), or undisclosed transmission of user data to third-party services;
+  3. Substantial external-format / broker statement parsers submitted without real anonymized samples or real end-to-end verification.
+- **Discuss larger additions first**: Before adding a new data provider, search engine, broker parser, third-party dependency, or substantial feature, open an Issue first to align on necessity and samples. Regular bug fixes, doc corrections, and small focused improvements can go straight to a PR.
+
 ### Commit Message Convention
 
 This project follows [Conventional Commits](https://www.conventionalcommits.org/):
@@ -70,22 +91,26 @@ docs: update README deployment section
 ### Code Style
 
 - Python code follows PEP 8 (line length: 120).
+- Write all runtime `logger.*` / `logging.*` messages in concise English; keep user-facing reports, notifications, and bot replies localized.
 - Add docstrings to functions and classes.
 - Add comments for non-obvious logic.
-- Update relevant documentation when adding new features.
+- Update module docs when changing user-visible contracts, config keys, or deployment steps; small bug fixes and non-contract tweaks do **not** need to append entries to `docs/full-guide.md` / `docs/full-guide_EN.md` (this avoids cross-PR merge conflicts and can be rolled up at release time).
 
 ### CI Checks
 
 After opening a PR, CI will automatically run the following PR checks:
 
-PRs that only change ordinary `docs/**`, non-governance Markdown, or `LICENSE` keep lightweight change detection, governance validation, and gate summarization, while skipping the three backend test shards, Docker, Web, and desktop packaging. Contract documentation, static API specifications, and Markdown fixtures read directly by offline tests still trigger backend tests. Governance assets such as `AGENTS.md`, `.github/instructions/**`, and `.claude/skills/**` are still validated by `ai-governance`; runtime-affecting text files such as configuration, dependency, and workflow files still run their corresponding full checks.
+PRs that only change ordinary `docs/**`, non-governance Markdown, or `LICENSE` keep lightweight change detection, governance validation, and gate summarization, while skipping the three backend test shards, Docker, Web, and desktop packaging. Contract documentation, static API specifications, and Markdown fixtures read directly by offline tests still trigger backend tests. Governance assets such as `AGENTS.md`, `.github/instructions/**`, and `.agents/skills/**` are still validated by `ai-governance`; runtime-affecting text files such as configuration, dependency, and workflow files still run their corresponding full checks.
 
 | Check | Description | Required |
 |-------|-------------|:--------:|
-| `backend-gate` | `scripts/ci_gate.sh` — py_compile + flake8 critical errors + `./scripts/test.sh code` + `./scripts/test.sh yfinance` + offline pytest | ✅ |
+| `backend-gate` | `scripts/ci_gate.sh` — py_compile + flake8 critical errors + English log check + offline pytest (including symbol recognition and YFinance conversion) | ✅ |
 | `docker-build` | Docker image build and key module import smoke test | ✅ |
-| `web-gate` | `npm run lint` + `npm run build` (triggered when `apps/dsa-web/` changes) | ✅ (when triggered) |
+| `web-gate` | Path-based Web lint, build, tests and Playwright screenshots in the `web-ui-evidence-<head SHA>` artifact | ✅ (when triggered) |
 | `pr-review` | Automatic PR triggering is temporarily paused. Maintainers can still run it by PR number through `workflow_dispatch`; it reads PR metadata and diff through the GitHub API and never checks out or executes fork PR code. | ❌ (advisory) |
+| `pr-labeler` | Runs automatically via the GitHub API on PR open/update to apply path and size labels without checking out or executing fork PR code. | ❌ (advisory) |
+
+`./scripts/test.sh code` and `./scripts/test.sh yfinance` remain available and run the same pytest cases as offline CI. Install the test dependencies from `.github/requirements-ci.txt` first.
 
 Separately, the repository also has a non-blocking `network-smoke` workflow in `.github/workflows/network-smoke.yml`, but it is only triggered by `schedule` and `workflow_dispatch`, not by pull requests.
 
@@ -93,9 +118,11 @@ Separately, the repository also has a non-blocking `network-smoke` workflow in `
 
 ```bash
 # Backend gate (recommended)
-pip install -r requirements.txt
-pip install flake8 pytest
+python -m pip install -r .github/requirements-ci.txt
 ./scripts/ci_gate.sh
+
+# Check runtime Python logs for English-only messages
+python scripts/check_english_logs.py
 
 # Frontend gate (only if you changed apps/dsa-web/)
 cd apps/dsa-web
@@ -108,18 +135,26 @@ npm run build
 
 When modifying a Chinese-language core document (e.g., `docs/full-guide.md`), your PR description **must state** whether the corresponding English document has been updated. If not updated, explain why.
 
-## 📋 Priority Areas for Contribution
+### Version releases
 
-- 🔔 New notification channels (e.g., Slack, Matrix)
-- 🤖 New AI model integrations
-- 📊 New data source adapters
-- 🐛 Bug fixes and performance improvements
-- 📖 Documentation improvements and translations
+The release workflow resolves the version tag to a full commit SHA. The backend gate shards, Docker builds and desktop builds use that commit. Before publication of public image tags, the workflow checks that the current run has unexpired release notes and Windows and macOS artifacts. Re-run the entire release workflow if the artifacts have expired.
+
+## 📋 Product Direction & Priority Areas for Contribution
+
+The project already has a complete end-to-end workflow and follows a **"do less, better"** principle: prioritize subtraction, simplicity, and core reliability over adding niche features, duplicate config templates, parallel entry points, or low-frequency toggles. **Before developing a substantial new feature, we recommend opening an Issue first to align on necessity and scope; regular bug fixes, UX improvements, and small focused enhancements can be submitted directly as PRs.**
+
+Priority areas (ordered by priority; see [README](../README.md) for core entry points):
+
+- 🐛 **Core bug fixes & reliability** (data ingestion, analysis quality, timeout/fallback isolation, notification delivery)
+- ✨ **Simplification & subtraction** (streamlining config/UX, removing redundant paths, improving diagnostics)
+- ⚡ **Performance & deterministic tests** (covering real risk paths)
+- 📖 **Accurate, concise documentation** (aligned with executable code without duplicating guides)
+- 🧩 **High-value core capabilities aligned in an Issue first** (clear, frequent user value without adding unnecessary complexity)
 
 ## ❓ Questions
 
 Feel free to:
 - Open an Issue for discussion.
-- Browse existing Issues and Discussions.
+- Browse existing Issues.
 
 Thank you for contributing! 🎉

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -35,6 +34,11 @@ from api.v1.schemas.system_config import (
     ValidateSystemConfigResponse,
 )
 from src.auth import COOKIE_NAME, is_auth_enabled, refresh_auth_state, verify_session
+from src.core.desktop_runtime import (
+    DESKTOP_SESSION_COOKIE_NAME,
+    is_desktop_mode,
+    verify_desktop_session_token,
+)
 from src.services.system_config_service import (
     ConfigConflictError,
     ConfigImportError,
@@ -91,33 +95,58 @@ class EnvBackupAccessDenied(Exception):
         self.message = message
 
 
+def _has_valid_desktop_session(request: Request) -> bool:
+    """Verify the per-launch desktop session token via HttpOnly cookie."""
+    cookies = getattr(request, "cookies", None) or {}
+    cookie_token = cookies.get(DESKTOP_SESSION_COOKIE_NAME) or ""
+    return verify_desktop_session_token(cookie_token)
+
+
 def _allow_env_backup_access(request: Request) -> None:
     """Gate raw .env backup/restore to explicit secure modes.
 
-    - Desktop runtime keeps existing local behavior via DSA_DESKTOP_MODE.
+    - Valid superadmin session is accepted whenever admin auth is enabled.
+    - Desktop runtime (DSA_DESKTOP_MODE=true) without an authenticated admin
+      session requires a matching per-launch HttpOnly dsa_desktop_session cookie.
     - Non-desktop runtime must have admin auth enabled and a valid session.
     """
-    if os.getenv("DSA_DESKTOP_MODE") == "true":
-        return
-
     refresh_auth_state()
-    if not is_auth_enabled():
-        raise EnvBackupAccessDenied(
-            status_code=403,
-            message="System config backup is disabled; enable admin authentication first",
-        )
+    desktop_mode = is_desktop_mode()
+    cookies = getattr(request, "cookies", None) or {}
+    if is_auth_enabled():
+        cookie_val = cookies.get(COOKIE_NAME)
+        if cookie_val and verify_session(cookie_val):
+            # 多用户模式下认证开启时，只有唯一超管可导出/导入原始 .env。
+            from api.deps import require_superadmin
 
-    from api.deps import require_superadmin
-
-    try:
-        require_superadmin(request)
-    except HTTPException as exc:
-        if exc.status_code == 401:
+            try:
+                require_superadmin(request)
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    raise EnvBackupAccessDenied(
+                        status_code=401,
+                        message="System config backup requires a valid admin session",
+                    ) from exc
+                raise
+            return
+        if not desktop_mode:
             raise EnvBackupAccessDenied(
                 status_code=401,
                 message="System config backup requires a valid admin session",
-            ) from exc
-        raise
+            )
+
+    if desktop_mode:
+        if _has_valid_desktop_session(request):
+            return
+        raise EnvBackupAccessDenied(
+            status_code=403,
+            message="System config backup requires a valid desktop session",
+        )
+
+    raise EnvBackupAccessDenied(
+        status_code=403,
+        message="System config backup is disabled; enable admin authentication first",
+    )
 
 
 def _raise_env_backup_access_error(exc: EnvBackupAccessDenied) -> None:
@@ -582,18 +611,21 @@ def test_llm_channel(
 ) -> TestLLMChannelResponse:
     """Validate and test one channel definition without writing `.env`."""
     try:
-        payload = service.test_llm_channel(
-            name=request.name,
-            protocol=request.protocol,
-            api_surface=request.api_surface,
-            base_url=request.base_url,
-            api_key=request.api_key,
-            models=request.models,
-            enabled=request.enabled,
-            timeout_seconds=request.timeout_seconds,
-            capability_checks=request.capability_checks,
-            use_saved_secret=request.use_saved_secret,
-        )
+        test_kwargs: dict = {
+            "name": request.name,
+            "protocol": request.protocol,
+            "api_surface": request.api_surface,
+            "base_url": request.base_url,
+            "api_key": request.api_key,
+            "models": request.models,
+            "enabled": request.enabled,
+            "timeout_seconds": request.timeout_seconds,
+            "capability_checks": request.capability_checks,
+            "use_saved_secret": request.use_saved_secret,
+        }
+        if request.extra_headers is not None:
+            test_kwargs["extra_headers"] = request.extra_headers
+        payload = service.test_llm_channel(**test_kwargs)
         return TestLLMChannelResponse.model_validate(payload)
     except (ValueError, TypeError) as exc:
         raise HTTPException(
@@ -674,15 +706,18 @@ def discover_llm_channel_models(
 ) -> DiscoverLLMChannelModelsResponse:
     """Discover models for one channel definition without writing `.env`."""
     try:
-        payload = service.discover_llm_channel_models(
-            name=request.name,
-            protocol=request.protocol,
-            base_url=request.base_url,
-            api_key=request.api_key,
-            models=request.models,
-            timeout_seconds=request.timeout_seconds,
-            use_saved_secret=request.use_saved_secret,
-        )
+        discover_kwargs: dict = {
+            "name": request.name,
+            "protocol": request.protocol,
+            "base_url": request.base_url,
+            "api_key": request.api_key,
+            "models": request.models,
+            "timeout_seconds": request.timeout_seconds,
+            "use_saved_secret": request.use_saved_secret,
+        }
+        if request.extra_headers is not None:
+            discover_kwargs["extra_headers"] = request.extra_headers
+        payload = service.discover_llm_channel_models(**discover_kwargs)
         return DiscoverLLMChannelModelsResponse.model_validate(payload)
     except (ValueError, TypeError) as exc:
         raise HTTPException(
@@ -727,5 +762,32 @@ def get_system_config_schema(
             detail={
                 "error": "internal_error",
                 "message": "加载系统配置结构失败",
+            },
+        )
+
+
+@router.get(
+    "/doctor",
+    responses={
+        200: {"description": "Offline secret-redacted diagnostic report"},
+        500: {"description": "Internal server error", "model": ErrorResponse},
+    },
+    summary="Run offline system diagnostics (doctor)",
+    description="Evaluate config, LLM readiness, notification channels, storage writability, and watchlist safely with secrets redacted.",
+)
+def get_system_doctor_report() -> dict:
+    """Run offline read-only system doctor checks."""
+    from src.config import get_config
+    from src.services.doctor_service import run_doctor_diagnostics
+
+    try:
+        return run_doctor_diagnostics(get_config())
+    except Exception as exc:
+        logger.error("Failed to run system doctor diagnostics: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "internal_error",
+                "message": "Failed to run system doctor diagnostics",
             },
         )

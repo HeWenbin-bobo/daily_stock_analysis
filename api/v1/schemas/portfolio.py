@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 class PortfolioAccountCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     broker: Optional[str] = Field(None, max_length=64)
-    market: Literal["cn", "hk", "us", "jp", "kr", "tw"] = "cn"
+    market: Literal["cn", "hk", "us", "jp", "kr", "tw", "au"] = "cn"
     base_currency: str = Field("CNY", min_length=3, max_length=8)
     owner_id: Optional[str] = Field(None, max_length=64)
 
@@ -20,7 +20,7 @@ class PortfolioAccountCreateRequest(BaseModel):
 class PortfolioAccountUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=64)
     broker: Optional[str] = Field(None, max_length=64)
-    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw"]] = None
+    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw", "au"]] = None
     base_currency: Optional[str] = Field(None, min_length=3, max_length=8)
     owner_id: Optional[str] = Field(None, max_length=64)
     is_active: Optional[bool] = None
@@ -36,6 +36,8 @@ class PortfolioAccountItem(BaseModel):
     is_active: bool
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    ledger_scope: Optional[str] = None
+    previous_ledger_scopes: Optional[List[str]] = None
 
 
 class PortfolioAccountListResponse(BaseModel):
@@ -47,12 +49,12 @@ class PortfolioTradeCreateRequest(BaseModel):
     symbol: str = Field(..., min_length=1, max_length=16)
     trade_date: date
     side: Literal["buy", "sell"]
-    # 数值入口加上限护栏，防天文数字污染持仓统计
-    quantity: float = Field(..., gt=0, le=1e12)
-    price: float = Field(..., gt=0, le=1e9)
-    fee: float = Field(0.0, ge=0, le=1e9)
-    tax: float = Field(0.0, ge=0, le=1e9)
-    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw"]] = None
+    # 数值入口加上限护栏，防天文数字污染持仓统计；非有限值一律拒绝
+    quantity: float = Field(..., gt=0, le=1e12, allow_inf_nan=False)
+    price: float = Field(..., gt=0, le=1e9, allow_inf_nan=False)
+    fee: float = Field(0.0, ge=0, le=1e9, allow_inf_nan=False)
+    tax: float = Field(0.0, ge=0, le=1e9, allow_inf_nan=False)
+    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw", "au"]] = None
     currency: Optional[str] = Field(None, min_length=3, max_length=8)
     trade_uid: Optional[str] = Field(None, max_length=128)
     note: Optional[str] = Field(None, max_length=255)
@@ -62,7 +64,7 @@ class PortfolioCashLedgerCreateRequest(BaseModel):
     account_id: int
     event_date: date
     direction: Literal["in", "out"]
-    amount: float = Field(..., gt=0, le=1e12)
+    amount: float = Field(..., gt=0, le=1e12, allow_inf_nan=False)
     currency: Optional[str] = Field(None, min_length=3, max_length=8)
     note: Optional[str] = Field(None, max_length=255)
 
@@ -72,19 +74,21 @@ class PortfolioCorporateActionCreateRequest(BaseModel):
     symbol: str = Field(..., min_length=1, max_length=16)
     effective_date: date
     action_type: Literal["cash_dividend", "split_adjustment"]
-    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw"]] = None
+    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw", "au"]] = None
     currency: Optional[str] = Field(None, min_length=3, max_length=8)
-    cash_dividend_per_share: Optional[float] = Field(None, ge=0, le=1e6)
-    split_ratio: Optional[float] = Field(None, gt=0, le=1e6)
+    cash_dividend_per_share: Optional[float] = Field(None, ge=0, le=1e6, allow_inf_nan=False)
+    split_ratio: Optional[float] = Field(None, gt=0, le=1e6, allow_inf_nan=False)
     note: Optional[str] = Field(None, max_length=255)
 
 
 class PortfolioEventCreatedResponse(BaseModel):
     id: int
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioDeleteResponse(BaseModel):
     deleted: int
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioTradeListItem(BaseModel):
@@ -250,6 +254,7 @@ class PortfolioImportCommitResponse(BaseModel):
     failed_count: int
     dry_run: bool
     errors: List[str] = Field(default_factory=list)
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioImportBrokerItem(BaseModel):

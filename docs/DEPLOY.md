@@ -126,6 +126,21 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 ---
 
+### Railway 使用已发布的容器镜像
+
+如果从源码构建时遇到 cache mount 缺少 ID 或不支持 `VOLUME` 的错误（#2835），可直接部署镜像，跳过仓库 Dockerfile 的解析。此路径部署的是已发布的版本，不能自动带入未发布的源码修改。
+
+1. 在 [Railway 服务](https://docs.railway.com/services) 中选择 Docker Image，填写 `ghcr.io/zhulinsen/daily_stock_analysis:latest`。生产环境建议用已验证的镜像摘要固定版本。先保持服务私有。
+2. 挂载一个 [Railway Volume](https://docs.railway.com/volumes/reference) 到 `/app/data`，设置 `DATABASE_PATH=/app/data/stock_analysis.db`、`ENV_FILE=/app/data/runtime.env`。单实例运行，资源有限时从 `MAX_WORKERS=1` 开始。定时任务可在同一服务设置 `SCHEDULE_ENABLED=true`，避免多个服务并发写入同一 SQLite 文件。
+3. 将健康检查路径设为 `/health`。Railway 的[自定义启动命令](https://docs.railway.com/deployments/start-command)会覆盖镜像入口。使用以下单行命令展开平台端口，并保留镜像的数据目录权限修复及降权流程。
+
+   ```sh
+   /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
+   ```
+
+4. 在开放公网访问前，通过私有终端以容器内的 `dsa` 用户编辑持久卷上的 `/app/data/runtime.env`，确认文件中有 `ADMIN_AUTH_ENABLED=true`。认证模块直接读取这个文件，仅设置同名平台变量不会启用认证。保留已有配置，重启服务后以同一用户执行 `python -m src.auth reset_password`，交互设置管理员密码。确认未登录时受保护的接口要求认证，再绑定公网域名。
+5. 检查 `/health`、登录和历史记录。重启后确认记录仍在。升级前先备份卷，记录当前镜像摘要，以便恢复匹配的数据和镜像。
+
 ## 🖥️ 方案二：直接部署
 
 ### 1. 安装 Python 环境
@@ -146,6 +161,8 @@ source /opt/stock-analyzer/venv/bin/activate
 cd /opt/stock-analyzer
 pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
+
+> **零额外 LLM SDK 依赖**：OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Ollama 及任意第三方中转站均通过原生 `httpx` 运行，仅安装 `requirements.txt` 即可。仅当使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`；AWS Bedrock / SageMaker 请通过 OpenAI 兼容端点或中转网关接入（`LLM_CHANNELS=custom`）。
 
 ### 3. 配置环境变量
 
@@ -233,7 +250,7 @@ journalctl -u stock-analyzer -f
 
 | 配置项 | 说明 | 获取方式 |
 |--------|------|----------|
-| `AIHUBMIX_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `ANSPIRE_API_KEYS` | AI 模型至少配置一个；按需选择服务商 | 对应服务商控制台 |
+| `MODELFLARE_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `AIHUBMIX_KEY` / `ANSPIRE_API_KEYS` | AI 模型至少配置一个；按需选择服务商 | 对应服务商控制台 |
 | `STOCK_LIST` | 自选股列表 | 逗号分隔的股票代码；已登记指数显式形态（如 `sh000016`、`930606.CSI`、`sz399365`）经一次性 `--stocks` 或 GitHub Actions 入口支持（本地 `.env`/Docker 无参数默认运行保持股票语义，指数需配 `--stocks`），规则见 [指数自选股配置](full-guide.md#指数自选股配置) |
 | 通知渠道 | 至少配置一个，如企业微信、飞书、Telegram 或邮件 | 对应通知平台 |
 
@@ -244,8 +261,8 @@ journalctl -u stock-analyzer -f
 | `SCHEDULE_ENABLED` | `false` | 是否启用定时任务 |
 | `SCHEDULE_TIME` | `18:00` | 每日执行时间 |
 | `MARKET_REVIEW_ENABLED` | `true` | 是否启用大盘复盘 |
-| `AIHUBMIX_KEY` | - | AIHubMix 一 Key 多模型（推荐） |
 | `SERPAPI_API_KEYS` | - | SerpAPI 实时金融新闻搜索（推荐） |
+| `AIHUBMIX_KEY` | - | AIHubMix API Key（可选） |
 | `ANSPIRE_API_KEYS` | - | [Anspire](https://open.anspire.cn/dsa?share_code=QFBC0FYC) API Key（可选，模型与搜索共用；可用性以账号权限为准） |
 | `TAVILY_API_KEYS` | - | Tavily 新闻搜索（可选） |
 | `MINIMAX_API_KEYS` | - | MiniMax 搜索（可选） |
@@ -373,6 +390,17 @@ deploy:
 
 **验证**：用浏览器开发者工具（F12 → Network）检查是否有 `/assets/index-*.js` 和 `/assets/index-*.css` 的 404 错误；如有，说明资源缺失，按上述步骤重新构建即可。
 
+### 6. Apple Silicon / ARM64 Linux 虚拟机报 `Exited (132)` 或 `Illegal instruction`
+
+**症状**：在 Apple Silicon（如 M4）宿主机上的新内核 Linux 虚拟机（`aarch64`，如 Ubuntu 26.04 VM）中，运行容器立即以 `Exited (132)` 退出，或本地 `docker build` 在 Python 冒烟步骤报 `Illegal instruction (core dumped)`。
+
+**根因**：部分新内核 ARM64 虚拟机向客户机暴露了 `HWCAP2_SME`，触发 NumPy 内置 OpenBLAS 分发到当前非 streaming 模式不支持的 SME 指令集。
+
+**解决方法**：
+
+- **Docker 部署**：新版 `Dockerfile` 与启动入口已在 `aarch64`/`arm64` 下默认注入 `OPENBLAS_CORETYPE=ARMV8`（不影响 `x86_64`）；若使用旧镜像或通过 `docker-compose exec` 直接执行命令，可在 `.env` 中显式添加 `OPENBLAS_CORETYPE=ARMV8`（单次 `docker run` 加 `-e OPENBLAS_CORETYPE=ARMV8`）。
+- **直接部署（pip + python）**：在较新的 Linux 发行版（如默认携带 Python 3.14 的 Ubuntu 26.04）上，建议使用 **Python 3.11 或 3.12** 创建虚拟环境，以直接命中 `requirements.txt` 锁定版本的 `aarch64` 预编译 wheel、避免源码编译失败；若运行时仍出现 `Illegal instruction`，启动前设置 `export OPENBLAS_CORETYPE=ARMV8`。
+
 ---
 
 ## 🔄 快速迁移
@@ -441,10 +469,10 @@ git push -u origin main
 
 | Secret 名称 | 说明 | 必填 |
 |------------|------|------|
-| `AIHUBMIX_KEY` | AIHubMix API Key（一 Key 多模型） | 推荐 |
 | `ANTHROPIC_API_KEY` | Anthropic API Key | 可选 |
 | `GEMINI_API_KEY` | Gemini AI API Key | 可选 |
 | `OPENAI_API_KEY` | OpenAI 兼容 API Key | 可选 |
+| `AIHUBMIX_KEY` | AIHubMix API Key | 可选 |
 | `WECHAT_WEBHOOK_URL` | 企业微信机器人 Webhook | 可选* |
 | `FEISHU_WEBHOOK_URL` | 飞书机器人 Webhook | 可选* |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot Token | 可选* |
@@ -452,7 +480,7 @@ git push -u origin main
 | `TELEGRAM_MESSAGE_THREAD_ID` | Telegram Topic ID | 可选* |
 | `EMAIL_SENDER` | 发件人邮箱 | 可选* |
 | `EMAIL_PASSWORD` | 邮箱授权码 | 可选* |
-| `SERVERCHAN3_SENDKEY` | Server酱³ Sendkey | 可选* |
+| `SERVERCHAN3_SENDKEY` | Server酱 SendKey（兼容 Max `scx-` / Server酱³ `sctp` / Turbo `SCT`） | 可选* |
 | `CUSTOM_WEBHOOK_URLS` | 自定义 Webhook（多个逗号分隔） | 可选* |
 | `STOCK_LIST` | 自选股列表，如 `600519,300750` | ✅ |
 | `SERPAPI_API_KEYS` | SerpAPI Key | 推荐 |
@@ -464,7 +492,8 @@ git push -u origin main
 | `SEARXNG_BASE_URLS` | SearXNG 自建实例（无配额兜底，需在 settings.yml 启用 format: json）；留空时仅在显式启用公共实例发现后使用 `searx.space` | 可选 |
 | `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 是否在 `SEARXNG_BASE_URLS` 为空时自动从 `searx.space` 获取公共实例（默认 `false`） | 可选 |
 | `TUSHARE_TOKEN` | Tushare Token | 可选 |
-| `GEMINI_MODEL` | 模型名称（默认 gemini-3.6-flash） | 可选 |
+| `FINNHUB_API_KEY` | Finnhub 美股数据源 API Key（用于名称查询及已有美股实时报价字段补充；日线需对应套餐权限，权限不足时自动回退至其他已启用日线数据源） | 可选 |
+| `GEMINI_MODEL` | 模型名称（默认 gemini-4-hydrogen） | 可选 |
 
 > *注：通知渠道至少配置一个，支持多渠道同时推送
 

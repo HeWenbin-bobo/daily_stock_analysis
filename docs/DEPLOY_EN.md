@@ -117,6 +117,21 @@ If you explicitly set `--user` / Compose `user:`, or use read-only mounts, rootl
 
 ---
 
+### Deploy the published container image on Railway
+
+If a source build fails because a cache mount lacks an ID or the builder rejects `VOLUME` (#2835), deploy the published image to skip Dockerfile parsing. This path does not include unreleased source changes.
+
+1. Choose Docker Image when creating a [Railway service](https://docs.railway.com/services). Enter `ghcr.io/zhulinsen/daily_stock_analysis:latest`. Pin a verified image digest for production. Keep the service private during setup.
+2. Mount a [Railway Volume](https://docs.railway.com/volumes/reference) at `/app/data`. Set `DATABASE_PATH=/app/data/stock_analysis.db` and `ENV_FILE=/app/data/runtime.env`. Use one replica and start with `MAX_WORKERS=1` on small instances. Set `SCHEDULE_ENABLED=true` in the same service for scheduled runs to avoid multiple services writing to the same SQLite file.
+3. Set the health check path to `/health`. Railway's [custom start command](https://docs.railway.com/deployments/start-command) overrides the image entrypoint. This command expands the platform port and keeps the image's directory permission checks and privilege drop.
+
+   ```sh
+   /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
+   ```
+
+4. Before enabling public access, use a private shell as the container's `dsa` user to edit `/app/data/runtime.env` on the volume. Preserve existing settings and ensure the file contains `ADMIN_AUTH_ENABLED=true`. Authentication reads this file directly. The platform variable alone has no effect. Restart the service and run `python -m src.auth reset_password` interactively as the same user. Verify that protected endpoints require authentication before adding a public domain.
+5. Check `/health`, sign in, and verify that history survives a restart. Before upgrading, back up the volume and record the image digest so that you can restore the matching data and image.
+
 ## Option 2: Direct Deployment
 
 ### 1. Install Python Environment
@@ -137,6 +152,8 @@ source /opt/stock-analyzer/venv/bin/activate
 cd /opt/stock-analyzer
 pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
+
+> **Zero Extra LLM SDK Dependencies**: OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Ollama, and arbitrary third-party relays run natively on `httpx` using only `requirements.txt`. Install `pip install google-auth` only if you use Google Vertex AI with GCP ADC / Service Account credentials; for AWS Bedrock / SageMaker, connect through an OpenAI-compatible endpoint or relay (`LLM_CHANNELS=custom`).
 
 ### 3. Configure Environment Variables
 
@@ -216,7 +233,7 @@ journalctl -u stock-analyzer -f
 
 | Config Item | Description | How to Get |
 |--------|------|----------|
-| `AIHUBMIX_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `ANSPIRE_API_KEYS` | Configure at least one AI model key; choose a provider as needed | Provider console |
+| `MODELFLARE_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `AIHUBMIX_KEY` / `ANSPIRE_API_KEYS` | Configure at least one AI model key; choose a provider as needed | Provider console |
 | `STOCK_LIST` | Watchlist | Comma-separated stock codes; registered-index explicit forms (e.g. `sh000016`, `930606.CSI`, `sz399365`) are supported via the one-shot `--stocks` argument or the GitHub Actions entry (local `.env`/Docker no-arg default runs keep stock semantics; use `--stocks` there for indices) — see [Index watchlist configuration](full-guide_EN.md#index-watchlist-configuration) |
 | Notification channel | Configure at least one, such as WeChat Work, Feishu, Telegram, or email | Notification provider |
 
@@ -227,8 +244,8 @@ journalctl -u stock-analyzer -f
 | `SCHEDULE_ENABLED` | `false` | Enable scheduled tasks |
 | `SCHEDULE_TIME` | `18:00` | Daily execution time |
 | `MARKET_REVIEW_ENABLED` | `true` | Enable market review |
-| `AIHUBMIX_KEY` | - | AIHubMix one-key multi-model access (recommended) |
 | `SERPAPI_API_KEYS` | - | SerpAPI realtime financial news search (recommended) |
+| `AIHUBMIX_KEY` | - | AIHubMix API key (optional) |
 | `ANSPIRE_API_KEYS` | - | [Anspire](https://open.anspire.cn/dsa?share_code=QFBC0FYC) API key (optional; shared by LLM and search; availability depends on account permissions) |
 | `TAVILY_API_KEYS` | - | Tavily news search (optional) |
 | `MINIMAX_API_KEYS` | - | MiniMax search (optional) |
@@ -326,6 +343,17 @@ deploy:
 
 For a constrained `512M` deployment, set `MAX_WORKERS=1`, start only one of `server` or `analyzer`, and reduce non-essential market review, news expansion, and image report tasks.
 
+### 5. `Exited (132)` or `Illegal instruction` on Apple Silicon / ARM64 Linux VMs
+
+**Symptom**: On newer-kernel `aarch64` Linux VMs running on Apple Silicon (e.g. M4 Ubuntu 26.04 VM), containers exit immediately with `Exited (132)` or `docker build` fails with `Illegal instruction (core dumped)`.
+
+**Root Cause**: Newer ARM64 VM kernels expose `HWCAP2_SME`, causing NumPy's bundled OpenBLAS dynamic dispatch to execute SME instructions unsupported in non-streaming mode.
+
+**Resolution**:
+
+- **Docker deployment**: Current `Dockerfile` and `entrypoint.sh` automatically default `OPENBLAS_CORETYPE=ARMV8` on `aarch64`/`arm64` (leaving `x86_64` untouched). If using an older image or running commands via `docker-compose exec`, add `OPENBLAS_CORETYPE=ARMV8` to `.env` (or pass `-e OPENBLAS_CORETYPE=ARMV8` to `docker run`).
+- **Direct deployment (pip + python)**: On bleeding-edge Linux distributions that default to Python 3.14 (such as Ubuntu 26.04), create your virtual environment with **Python 3.11 or 3.12** so pinned dependencies resolve prebuilt `aarch64` wheels instead of compiling C/Rust extensions from source, and `export OPENBLAS_CORETYPE=ARMV8` before starting if `Illegal instruction` occurs.
+
 ---
 
 ## Quick Migration
@@ -388,10 +416,10 @@ Add these Secrets:
 
 | Secret Name | Description | Required |
 |------------|------|------|
-| `AIHUBMIX_KEY` | AIHubMix API Key (one key for multiple model families) | Recommended |
 | `ANTHROPIC_API_KEY` | Anthropic API Key | Optional |
 | `GEMINI_API_KEY` | Gemini AI API Key | Optional |
 | `OPENAI_API_KEY` | OpenAI-compatible API Key | Optional |
+| `AIHUBMIX_KEY` | AIHubMix API key | Optional |
 | `WECHAT_WEBHOOK_URL` | WeChat Work Bot Webhook | Optional* |
 | `FEISHU_WEBHOOK_URL` | Feishu Bot Webhook | Optional* |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot Token | Optional* |
@@ -399,7 +427,7 @@ Add these Secrets:
 | `TELEGRAM_MESSAGE_THREAD_ID` | Telegram Topic ID | Optional* |
 | `EMAIL_SENDER` | Sender email | Optional* |
 | `EMAIL_PASSWORD` | Email authorization code | Optional* |
-| `SERVERCHAN3_SENDKEY` | ServerChan v3 Sendkey | Optional* |
+| `SERVERCHAN3_SENDKEY` | ServerChan SendKey (supports Max `scx-`, SC3 `sctp`, and Turbo `SCT`) | Optional* |
 | `CUSTOM_WEBHOOK_URLS` | Custom Webhook (comma-separated for multiple) | Optional* |
 | `STOCK_LIST` | Watchlist, e.g., `600519,300750` | ✅ |
 | `SERPAPI_API_KEYS` | SerpAPI Key | Recommended |
@@ -409,7 +437,8 @@ Add these Secrets:
 | `BRAVE_API_KEYS` | Brave Search API Key | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | Optional |
 | `TUSHARE_TOKEN` | Tushare Token | Optional |
-| `GEMINI_MODEL` | Model name (default gemini-3.6-flash) | Optional |
+| `FINNHUB_API_KEY` | Finnhub US stock data source API key (for symbol lookup and supplementing existing US realtime quotes; daily candles require a compatible plan and automatically fall back to other enabled daily sources when unavailable) | Optional |
+| `GEMINI_MODEL` | Model name (default gemini-4-hydrogen) | Optional |
 
 > *Note: Configure at least one notification channel, multiple channels supported for simultaneous push
 

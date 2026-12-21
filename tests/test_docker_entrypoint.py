@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -9,9 +10,21 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _entrypoint_shell() -> str:
+    # Git for Windows' bin/sh.exe launcher prepends system tools to PATH.
+    # Run its shell directly so the test doubles for id, chown and uname win.
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            shell = Path(git).resolve().parents[1] / "usr" / "bin" / "sh.exe"
+            if shell.is_file():
+                return str(shell)
+    return "sh"
+
+
 def test_docker_entrypoint_has_valid_shell_syntax() -> None:
     subprocess.run(
-        ["sh", "-n", str(REPO_ROOT / "docker" / "entrypoint.sh")],
+        [_entrypoint_shell(), "-n", str(REPO_ROOT / "docker" / "entrypoint.sh")],
         check=True,
     )
 
@@ -30,6 +43,8 @@ def test_dockerfile_bundles_builtin_screening_engine() -> None:
 
     assert "screening.git" not in requirements.lower()
     assert "pip install -r requirements.txt" in dockerfile
+    assert "INSTALL_LITELLM" not in dockerfile
+    assert "requirements-litellm.txt" not in dockerfile
     assert "--mount=type=cache,target=/root/.cache/pip" in dockerfile
     assert "import src.services.screening.pipeline" in dockerfile
 
@@ -122,7 +137,7 @@ def test_documented_compose_exec_commands_run_as_dsa() -> None:
 
 def _write_fake_command(fakebin: Path, name: str, body: str) -> None:
     command = fakebin / name
-    command.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+    command.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
     command.chmod(0o755)
 
 
@@ -137,6 +152,8 @@ def _prepare_fake_entrypoint_tools(tmp_path: Path, find_body: str) -> tuple[Path
         "id",
         'if [ "${1:-}" = "-u" ]; then printf "0\\n"; else printf "0\\n"; fi\n',
     )
+    # The gosu stub uses exec, which needs an executable even for a no-op.
+    _write_fake_command(fakebin, "entrypoint-ok", "exit 0\n")
     _write_fake_command(fakebin, "mkdir", "exit 0\n")
     _write_fake_command(fakebin, "find", find_body)
     _write_fake_command(
@@ -172,13 +189,13 @@ def _run_entrypoint_with_fake_tools(
     chown_exit: int,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    env["PATH"] = f"{fakebin}:{env['PATH']}"
+    env["PATH"] = f"{fakebin}{os.pathsep}{env['PATH']}"
     env["FAKE_LOG_DIR"] = str(log_dir)
     env["GOSU_WRITE_EXIT"] = str(gosu_write_exit)
     env["CHOWN_EXIT"] = str(chown_exit)
 
     return subprocess.run(
-        ["sh", str(REPO_ROOT / "docker" / "entrypoint.sh"), "true"],
+        [_entrypoint_shell(), str(REPO_ROOT / "docker" / "entrypoint.sh"), "entrypoint-ok"],
         check=True,
         capture_output=True,
         text=True,
@@ -229,7 +246,8 @@ def test_docker_entrypoint_skips_owner_chmod_when_chown_fails(tmp_path: Path) ->
     assert "still not writable by dsa" in result.stderr
 
 
-# ============================================================================
+# =====================================================================
+
 # update_version (v2) 镜像
 # ============================================================================
 
@@ -357,3 +375,53 @@ def test_v2_app_serves_frontend_and_respects_port_env() -> None:
     # 没有静态托管时只能靠 vite dev server，无法作为容器对外提供服务。
     assert "_mount_frontend" in app_py
     assert "V4_PORT" in app_py
+
+
+def test_dockerfile_guards_arm64_openblas_coretype_for_build_smoke_imports() -> None:
+    dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+
+    assert dockerfile.count('OPENBLAS_CORETYPE="${OPENBLAS_CORETYPE:-ARMV8}"') == 2
+    assert 'python -c "import src.services.screening.pipeline; import futu"' in dockerfile
+    assert "ENV OPENBLAS_CORETYPE" not in dockerfile
+
+
+def test_docker_entrypoint_defaults_openblas_coretype_on_arm64_only(tmp_path: Path) -> None:
+    fakebin, log_dir = _prepare_fake_entrypoint_tools(tmp_path, "exit 0\n")
+    _write_fake_command(
+        fakebin,
+        "uname",
+        'printf "%s\\n" "${FAKE_UNAME_M:-x86_64}"\n',
+    )
+    _write_fake_command(
+        fakebin,
+        "id",
+        'printf "%s\\n" "${FAKE_UID:-0}"\n',
+    )
+    _write_fake_command(fakebin, "print-openblas", 'printf "%s" "${OPENBLAS_CORETYPE-<unset>}"\n')
+
+    def run_probe(arch: str, uid: str = "0", preset: str | None = None) -> str:
+        env = os.environ.copy()
+        env["PATH"] = f"{fakebin}{os.pathsep}{env['PATH']}"
+        env["FAKE_LOG_DIR"] = str(log_dir)
+        env["GOSU_WRITE_EXIT"] = "0"
+        env["CHOWN_EXIT"] = "0"
+        env["FAKE_UNAME_M"] = arch
+        env["FAKE_UID"] = uid
+        if preset is None:
+            env.pop("OPENBLAS_CORETYPE", None)
+        else:
+            env["OPENBLAS_CORETYPE"] = preset
+        proc = subprocess.run(
+            [_entrypoint_shell(), str(REPO_ROOT / "docker" / "entrypoint.sh"), "print-openblas"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        return proc.stdout
+
+    assert run_probe("aarch64", uid="0") == "ARMV8"
+    assert run_probe("arm64", uid="1000") == "ARMV8"
+    assert run_probe("aarch64", uid="0", preset="NEOVERSEN1") == "NEOVERSEN1"
+    assert run_probe("x86_64", uid="0") == "<unset>"
+

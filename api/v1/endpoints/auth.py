@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from src import auth
 from src.services.auth_service import AuthError
 from src.services.captcha_service import CaptchaError
+from api.deps import get_system_config_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -85,6 +86,56 @@ def _cookie_params(request: Request) -> dict:
 
 def _set_cookie(response: Response, token: str, request: Request) -> None:
     response.set_cookie(auth.COOKIE_NAME, token, **_cookie_params(request))
+
+
+def _apply_auth_enabled(enabled: bool, request: Request | None = None) -> bool:
+    """Persist auth toggle to .env and reload runtime config.
+
+    The multi-user auth settings endpoint no longer exposes this toggle
+    (authentication is always on once accounts exist); the helper is kept for
+    config-reload regression tests that pin bootstrap env / desktop auth state.
+    """
+    from src.config import Config, setup_env
+    from src.core.config_manager import ConfigManager
+
+    manager_applied = False
+    if request is not None:
+        try:
+            service = get_system_config_service(request)
+            service.apply_simple_updates(
+                updates=[("ADMIN_AUTH_ENABLED", "true" if enabled else "false")],
+                mask_token="******",
+            )
+            manager_applied = True
+        except Exception as exc:
+            logger.warning(
+                "Failed to apply auth toggle via shared SystemConfigService, falling back: %s",
+                exc,
+                exc_info=True,
+            )
+            manager_applied = False
+
+    if not manager_applied:
+        try:
+            manager = ConfigManager()
+            manager.apply_updates(
+                updates=[("ADMIN_AUTH_ENABLED", "true" if enabled else "false")],
+                sensitive_keys=set(),
+                mask_token="******",
+            )
+            manager_applied = True
+        except Exception as exc:
+            logger.error("Failed to apply auth toggle via ConfigManager: %s", exc, exc_info=True)
+            manager_applied = False
+
+    if not manager_applied:
+        return False
+
+    Config.capture_bootstrap_process_env()
+    Config.reset_instance(preserve_bootstrap_process_env=True)
+    setup_env(override=True)
+    auth.refresh_auth_state()
+    return True
 
 
 @router.get("/captcha")

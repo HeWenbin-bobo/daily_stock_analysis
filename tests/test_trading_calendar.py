@@ -457,10 +457,14 @@ class InferMarketPhaseTestCase(unittest.TestCase):
             ),
             (
                 datetime(2026, 3, 27, 15, 50, tzinfo=ZoneInfo("Asia/Hong_Kong")),
-                trading_calendar.MarketPhase.CLOSING_AUCTION,
+                trading_calendar.MarketPhase.INTRADAY,
             ),
             (
                 datetime(2026, 3, 27, 16, 0, tzinfo=ZoneInfo("Asia/Hong_Kong")),
+                trading_calendar.MarketPhase.CLOSING_AUCTION,
+            ),
+            (
+                datetime(2026, 3, 27, 16, 10, tzinfo=ZoneInfo("Asia/Hong_Kong")),
                 trading_calendar.MarketPhase.POSTMARKET,
             ),
         )
@@ -930,7 +934,7 @@ class ComputeEffectiveRegionTestCase(unittest.TestCase):
         with patch.object(trading_calendar, "_XCALS_AVAILABLE", False):
             self.assertEqual(
                 trading_calendar.get_open_markets_today(),
-                {"cn", "hk", "us", "jp", "kr", "tw"},
+                {"cn", "hk", "us", "jp", "kr", "tw", "au"},
             )
 
     def test_both_all_open_returns_comma_joined_supported_markets(self):

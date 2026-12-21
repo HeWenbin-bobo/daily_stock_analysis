@@ -50,7 +50,8 @@ x-common: &common
 
     # Web/API service bind address (must be 0.0.0.0 inside container)
     - WEBUI_HOST=0.0.0.0
-    # 端口注意：下面的 ${API_PORT:-8000} 属于 compose 变量插值，只读取
+    # 端口优先级：API_PORT（兼容既有 Compose 部署与文档）> WEBUI_PORT（.env.example 默认）> 8000，无需在此硬编码
+    # 端口注意：下面的 ${API_PORT:-${WEBUI_PORT:-8000}} 属于 compose 变量插值，只读取
     # shell 环境变量或与本文件同目录的 docker/.env —— 根目录 .env 被 env_file
     # 注入进程环境，但**不参与插值**。改端口请用下面任一方式：
     #   API_PORT=9000 docker compose -f docker/docker-compose.yml up -d
@@ -94,10 +95,10 @@ services:
   server:
     <<: *common
     container_name: stock-server
-    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-8000}"]
+    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-${WEBUI_PORT:-8000}}"]
     # 若使用 network_mode: host，则以下 ports 映射无效，端口由 command 中的 --port 指定
     ports:
-      - "${API_PORT:-8000}:${API_PORT:-8000}"
+      - "${API_PORT:-${WEBUI_PORT:-8000}}:${API_PORT:-${WEBUI_PORT:-8000}}"
     # serve-only 收到 SIGTERM 会优雅关闭（main.py 注册了信号处理并驱动 uvicorn
     # 走完 lifespan teardown）；实测约 3s。留 60s 余量覆盖在途请求与 SQLite 收尾。
     stop_grace_period: 60s

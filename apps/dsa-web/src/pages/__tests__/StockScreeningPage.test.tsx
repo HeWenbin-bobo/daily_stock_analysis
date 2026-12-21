@@ -1,9 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScreeningHotspotDetail } from '../../api/screening';
+import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
+import { UiLanguageToggle } from '../../components/i18n/UiLanguageToggle';
 import StockScreeningPage from '../StockScreeningPage';
 
 const {
+  defaultGetScreenTask,
   enableScreening,
   getHistory,
   getRun,
@@ -31,7 +34,7 @@ const {
       maxResults: 3,
     };
   });
-  const getScreenTask = vi.fn(async (taskId: string) => {
+  const defaultGetScreenTask = async (taskId: string) => {
     void taskId;
     return {
       taskId: 'screen-task-1',
@@ -41,8 +44,10 @@ const {
       message: '任务执行完成',
       result: lastScreenResult,
     };
-  });
+  };
+  const getScreenTask = vi.fn(defaultGetScreenTask);
   return {
+    defaultGetScreenTask,
     enableScreening: vi.fn(),
     getHistory: vi.fn(),
     getRun: vi.fn(),
@@ -119,7 +124,8 @@ describe('StockScreeningPage', () => {
     getHotspotDetail.mockReset();
     getHotspots.mockReset();
     getStrategies.mockReset();
-    getScreenTask.mockClear();
+    getScreenTask.mockReset();
+    getScreenTask.mockImplementation(defaultGetScreenTask);
     navigate.mockReset();
     resetLastScreenResult();
     screenStocks.mockReset();
@@ -155,6 +161,7 @@ describe('StockScreeningPage', () => {
     getRun.mockRejectedValue(Object.assign(new Error('run not found'), {
       parsedError: {
         title: '选股任务不可恢复',
+        code: 'screening_screen_task_not_found',
         message: '服务端没有找到这次选股任务，可能后端已重启或任务记录已清理，请重新运行选股。',
         rawMessage: 'screening_screen_task_not_found',
         category: 'http_error',
@@ -163,16 +170,80 @@ describe('StockScreeningPage', () => {
     window.sessionStorage.clear();
   });
 
+  it('updates disabled controls when the UI language changes', async () => {
+    localStorage.setItem('dsa.uiLanguage', 'en');
+    getScreeningStatus.mockResolvedValueOnce({ enabled: false, available: true });
+    render(<UiLanguageProvider><UiLanguageToggle /><StockScreeningPage /></UiLanguageProvider>);
+    expect(await screen.findByRole('button', { name: 'Enable screening' })).toBeEnabled();
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Stock Screening');
+    expect(screen.getByRole('button', { name: 'Run screening' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Switch UI language' }));
+    expect(screen.getByRole('button', { name: '开启选股' })).toBeEnabled();
+    expect(getScreeningStatus).toHaveBeenCalledTimes(1);
+    localStorage.removeItem('dsa.uiLanguage');
+  });
+
   it('keeps implementation attribution and repeated guidance off the operation page', async () => {
     getScreeningStatus.mockResolvedValueOnce({ enabled: true, available: true });
 
     render(<StockScreeningPage />);
 
     expect(await screen.findByText('选股已开启')).toBeInTheDocument();
-    expect(screen.queryByText(/AlphaSift/)).not.toBeInTheDocument();
+    const alphaSiftMatches = screen.getAllByText(/AlphaSift/);
+    expect(alphaSiftMatches).toHaveLength(1);
+    expect(alphaSiftMatches[0].closest('a')).toHaveAttribute(
+      'href',
+      'https://alphasift.zhulinsen.tech/?lang=zh&utm_source=dsa_web_screening',
+    );
     expect(screen.queryByText(/theme_heat/)).not.toBeInTheDocument();
     expect(screen.queryByText('实验功能与风险提示')).not.toBeInTheDocument();
     expect(screen.queryByText('选股结果')).not.toBeInTheDocument();
+  });
+
+  it('renders localized AlphaSift header link and tooltip for zh and en', async () => {
+    localStorage.setItem('dsa.uiLanguage', 'zh');
+    getScreeningStatus.mockResolvedValue({ enabled: true, available: true });
+
+    try {
+      render(
+        <UiLanguageProvider>
+          <UiLanguageToggle />
+          <StockScreeningPage />
+        </UiLanguageProvider>,
+      );
+
+      const zhLink = await screen.findByRole('link', {
+        name: 'AlphaSift 今日榜单：访问多市场每日选股与公开 T+N 纸面跟踪（新窗口打开）',
+      });
+      expect(zhLink).toHaveAttribute('href', 'https://alphasift.zhulinsen.tech/?lang=zh&utm_source=dsa_web_screening');
+      expect(zhLink).toHaveAttribute('target', '_blank');
+      expect(zhLink).toHaveAttribute('rel', 'noopener noreferrer');
+      expect(zhLink).toHaveTextContent('AlphaSift 今日榜单');
+      expect(zhLink.getAttribute('aria-label')).toContain('AlphaSift 今日榜单');
+
+      fireEvent.mouseEnter(zhLink.parentElement!);
+      expect(await screen.findByRole('tooltip')).toHaveTextContent('AlphaSift：多市场每日自动选股与公开 T+N 纸面跟踪');
+      fireEvent.mouseLeave(zhLink.parentElement!);
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      const enLink = await screen.findByRole('link', {
+        name: 'AlphaSift Daily Picks: open multi-market daily stock screener (opens in a new tab)',
+      });
+      expect(enLink).toHaveAttribute('href', 'https://alphasift.zhulinsen.tech/?lang=en&utm_source=dsa_web_screening');
+      expect(enLink).toHaveTextContent('AlphaSift Daily Picks');
+      expect(enLink.getAttribute('aria-label')).toContain('AlphaSift Daily Picks');
+
+      fireEvent.focus(enLink.parentElement!);
+      const enTooltip = await screen.findByRole('tooltip');
+      expect(enTooltip).toHaveTextContent('AlphaSift: multi-market daily screening & public T+N paper track record');
+      expect(enTooltip.className).not.toContain('min-w-max');
+      expect(enTooltip.className).toContain('w-max');
+      expect(enTooltip.className).toContain('max-w-[min(18rem,calc(100vw-1rem))]');
+      expect(enTooltip.className).toContain('whitespace-normal');
+      fireEvent.blur(enLink.parentElement!);
+    } finally {
+      localStorage.removeItem('dsa.uiLanguage');
+    }
   });
 
   it('re-syncs enabled state when Screening availability check fails after config is enabled', async () => {
@@ -1225,6 +1296,8 @@ describe('StockScreeningPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
 
     expect(await screen.findByText('选股运行中')).toBeInTheDocument();
+    await waitFor(() => expect(getScreenTask).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/35%/)).toBeInTheDocument();
     expect(window.sessionStorage.getItem('dsa.screening.activeScreenTask.v1')).toContain('screen-task-1');
 
     firstRender.unmount();
@@ -1254,13 +1327,14 @@ describe('StockScreeningPage', () => {
     render(<StockScreeningPage />);
 
     await waitFor(() => expect(getScreenTask).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('选股任务仍在后台运行，状态轮询暂时超时，将自动重试。')).toBeInTheDocument();
     expect(screen.getByText('选股运行中')).toBeInTheDocument();
-    expect(screen.getByText('选股任务仍在后台运行，状态轮询暂时超时，将自动重试。')).toBeInTheDocument();
     expect(screen.queryByText(/连接上游服务超时/)).not.toBeInTheDocument();
     expect(window.sessionStorage.getItem('dsa.screening.activeScreenTask.v1')).toContain('screen-task-1');
   });
 
-  it('clears the persisted recovery state when a restored task becomes unrecoverable', async () => {
+  it.each(['zh', 'en'])('clears an expired task and explains how to recover in %s', async (language) => {
+    localStorage.setItem('dsa.uiLanguage', language);
     getScreeningStatus.mockResolvedValue({
       enabled: true,
       available: true,
@@ -1271,22 +1345,18 @@ describe('StockScreeningPage', () => {
       strategy: 'dual_low',
       maxResults: 3,
     }));
-    getScreenTask.mockRejectedValueOnce(Object.assign(new Error('选股任务不可恢复'), {
-      parsedError: {
-        title: '选股任务不可恢复',
-        message: '服务端没有找到这次选股任务，可能后端已重启或任务记录已清理，请重新运行选股。',
-        rawMessage: 'screening_screen_task_not_found',
-        category: 'http_error',
-      },
-    }));
+    getScreenTask.mockRejectedValueOnce({
+      response: { status: 404, data: { detail: { error: 'screening_screen_task_not_found', message: 'Task expired' } } },
+    });
 
-    render(<StockScreeningPage />);
+    render(<UiLanguageProvider><StockScreeningPage /></UiLanguageProvider>);
 
     await waitFor(() => expect(getScreenTask).toHaveBeenCalledTimes(1));
-    expect(screen.getByText(/选股任务不可恢复/)).toBeInTheDocument();
-    expect(screen.queryByText('选股运行中')).not.toBeInTheDocument();
+    expect(await screen.findByText(language === 'zh' ? /选股任务不可恢复/ : /server could not find this task/)).toBeInTheDocument();
+    expect(screen.queryByText(language === 'zh' ? '选股运行中' : 'Screening in progress')).not.toBeInTheDocument();
     // 不可恢复分支必须清理持久化恢复状态，避免刷新后反复恢复同一条失效任务
     expect(window.sessionStorage.getItem('dsa.screening.activeScreenTask.v1')).toBeNull();
+    localStorage.removeItem('dsa.uiLanguage');
   });
 
   it('keeps the persisted recovery state and history visible after filters change', async () => {
@@ -1759,7 +1829,7 @@ describe('StockScreeningPage', () => {
     expect(screen.queryByText(/Missing gemini_api_key/)).not.toBeInTheDocument();
     expect(screen.getByText(/排序：确定性因子/)).toBeInTheDocument();
     expect(screen.getByText('因子排序')).toBeInTheDocument();
-    expect(screen.getByText('本地后置评分: value_quality', { exact: true })).toBeInTheDocument();
+    expect(screen.getByText('历史摘要（来源未记录）：本地后置评分: value_quality', { exact: true })).toBeInTheDocument();
     expect(screen.queryByText(/主要优势：流动性 93、估值 87/)).not.toBeInTheDocument();
     expect(screen.queryByText(/LLM 已降级/)).not.toBeInTheDocument();
   });
@@ -1795,7 +1865,7 @@ describe('StockScreeningPage', () => {
 
     expect(screen.getByText('风险摘要')).toBeInTheDocument();
     expect(screen.getByText('资产质量仍需持续观察')).toBeInTheDocument();
-    expect(screen.getByText('主要优势：估值 88')).toBeInTheDocument();
+    expect(screen.getByText('历史摘要（来源未记录）：主要优势：估值 88')).toBeInTheDocument();
   });
 
   it('deduplicates Screening snapshot fallback warnings and source errors', async () => {
@@ -1878,6 +1948,7 @@ describe('StockScreeningPage', () => {
     });
     screenStocks.mockResolvedValueOnce({
       enabled: true,
+      effectiveFactorWeights: { liquidity: 1, size: 0 },
       candidates: [
         {
           rank: 1,
@@ -1885,11 +1956,13 @@ describe('StockScreeningPage', () => {
           name: '贵州茅台',
           score: 91.2,
           reason: 'Screening pick',
+          factorScores: { liquidity: 92.1, size: 97.23 },
           whySelected: [
             { code: 'selection_reason', text: 'Screening pick', source: 'screening', quality: 'observed' },
             { code: 'top_factors', text: '核心因子：liquidity 92.1、value 87.4', source: 'screening', quality: 'observed' },
           ],
           whyNow: [
+            { code: 'llm_catalyst', text: '潜在催化', source: 'llm', quality: 'inferred' },
             { code: 'news', text: '消息：贵州茅台最新公告', source: '测试源', quality: 'observed' },
             { code: 'quote_change_pct', text: '涨跌幅：+1.20%', source: 'realtime_quote', quality: 'observed', value: 1.2 },
           ],
@@ -1918,13 +1991,17 @@ describe('StockScreeningPage', () => {
 
     expect(await screen.findByText('深度补充：1 / 1')).toBeInTheDocument();
 
+    expect(screen.queryByText('97.23')).not.toBeInTheDocument();
+    expect(screen.getByText('92.10')).toBeInTheDocument();
     expect(screen.getByText('为什么入选')).toBeInTheDocument();
-    expect(screen.getByText('核心因子：liquidity 92.1、value 87.4')).toBeInTheDocument();
-    expect(within(screen.getByText('核心因子：liquidity 92.1、value 87.4').closest('li')!).getByText('来源：screening · 质量：observed')).toBeInTheDocument();
-    expect(screen.getByText('为什么现在')).toBeInTheDocument();
+    expect(screen.getByText('核心因子：流动性 92.1、估值 87.4')).toBeInTheDocument();
+    expect(within(screen.getByText('核心因子：流动性 92.1、估值 87.4').closest('li')!).getByText('来源：选股引擎 · 质量：已观测')).toBeInTheDocument();
+    expect(screen.getByText('近期动态')).toBeInTheDocument();
+    expect(within(screen.getByText('模型推测').parentElement!).getByText('潜在催化')).toBeInTheDocument();
+    expect(within(screen.getByText('近期动态').parentElement!).queryByText('潜在催化')).not.toBeInTheDocument();
     expect(screen.getByText('消息：贵州茅台最新公告')).toBeInTheDocument();
-    expect(within(screen.getByText('消息：贵州茅台最新公告').closest('li')!).getByText('来源：测试源 · 质量：observed')).toBeInTheDocument();
-    expect(within(screen.getByText('涨跌幅：+1.20%').closest('li')!).getByText('来源：realtime_quote · 质量：observed')).toBeInTheDocument();
+    expect(within(screen.getByText('消息：贵州茅台最新公告').closest('li')!).getByText('来源：测试源 · 质量：已观测')).toBeInTheDocument();
+    expect(within(screen.getByText('涨跌幅：+1.20%').closest('li')!).getByText('来源：实时行情 · 质量：已观测')).toBeInTheDocument();
     expect(screen.getByText('增强摘要')).toBeInTheDocument();
     expect(screen.getByText(/行情：现价 1688/)).toBeInTheDocument();
     expect(screen.getByText('相关新闻')).toBeInTheDocument();
@@ -2275,13 +2352,13 @@ describe('StockScreeningPage', () => {
     fireEvent.click(await screen.findByText('quality_value'));
     const selected = (await screen.findByText('为什么入选')).parentElement!;
     expect(within(selected).getAllByRole('listitem')).toHaveLength(4);
-    const expected = [['模型理由', 'llm', 'inferred'], ['加权因子', 'screening', 'observed'],
-      ['同文案', 'post_analyzer:scorecard', 'observed'], ['同文案', 'post_analyzer:external_http', 'inferred']];
+    const expected = [['模型理由', '模型', '推测'], ['加权因子', '选股引擎', '已观测'],
+      ['同文案', 'post_analyzer:scorecard', '已观测'], ['同文案', 'post_analyzer:external_http', '推测']];
     for (const [text, source, quality] of expected) {
       const row = within(selected).getByText(`来源：${source} · 质量：${quality}`).closest('li')!;
       expect(within(row).getByText(text, { exact: true })).toBeInTheDocument();
     }
-    expect(within(selected).getByText('综合质量：partial')).toBeInTheDocument();
+    expect(within(selected).getByText('综合质量：部分可用')).toBeInTheDocument();
   });
 
   it.each(['history', 'restore', 'post-analysis'])('preserves legacy run summaries with unknown provenance on %s', async (entry) => {
@@ -2304,15 +2381,15 @@ describe('StockScreeningPage', () => {
     render(<StockScreeningPage />);
     if (entry !== 'restore') fireEvent.click(await screen.findByText('quality_value'));
     expect(await screen.findByText('历史摘要（来源未记录）：旧版保存的估值理由')).toBeInTheDocument();
-    expect(screen.getByText('来源：legacy_result · 质量：unknown')).toBeInTheDocument();
+    expect(screen.getByText('来源：历史记录 · 质量：未知')).toBeInTheDocument();
     expect(screen.queryByText('暂无可验证的入选解释')).not.toBeInTheDocument();
-    expect(screen.getByText('暂无带来源的价格、消息或事件证据')).toBeInTheDocument();
+    expect(screen.queryByText('近期动态')).not.toBeInTheDocument();
     expect(screen.queryByText('涨跌幅：+0.00%')).not.toBeInTheDocument();
     expect(screen.queryByText(/核心因子：/)).not.toBeInTheDocument();
     expect(candidate).not.toHaveProperty('whySelected');
   });
 
-  it('shows an unknown why-now explanation instead of treating a placeholder zero as observed', async () => {
+  it('hides the empty timing panel instead of treating a placeholder zero as observed', async () => {
     getScreeningStatus.mockResolvedValueOnce({ enabled: true, available: true });
     screenStocks.mockResolvedValueOnce({
       enabled: true,
@@ -2353,8 +2430,354 @@ describe('StockScreeningPage', () => {
     const expandButton = screen.queryByRole('button', { name: '展开查看' });
     if (expandButton) fireEvent.click(expandButton);
 
-    expect(await screen.findByText('暂无带来源的价格、消息或事件证据')).toBeInTheDocument();
-    expect(screen.getByText(/来源：screening · 质量：unknown/)).toBeInTheDocument();
+    expect(await screen.findByText('本地因子入选')).toBeInTheDocument();
+    expect(screen.queryByText('近期动态')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无带来源的价格、消息或事件证据')).not.toBeInTheDocument();
     expect(screen.queryByText('涨跌幅：+0.00%')).not.toBeInTheDocument();
+  });
+
+  it('uses persisted run analysisSkills instead of mutable strategy catalog on single-stock deep analysis', async () => {
+    getScreeningStatus.mockResolvedValue({ enabled: true, available: true });
+    getStrategies.mockResolvedValue({
+      enabled: true,
+      strategyCount: 1,
+      strategies: [
+        {
+          id: 'custom_growth',
+          name: 'Custom Growth',
+          description: 'Mutated strategy catalog',
+          analysisSkills: ['bull_trend'],
+          marketScope: ['cn'],
+        },
+      ],
+    });
+    const runWithPersisted = {
+      runId: 'run-persisted-skills',
+      strategy: 'custom_growth',
+      market: 'cn',
+      candidateCount: 1,
+    };
+    const runWithEmpty = {
+      runId: 'run-empty-skills',
+      strategy: 'custom_growth',
+      market: 'cn',
+      candidateCount: 1,
+    };
+    getHistory.mockResolvedValue({
+      enabled: true,
+      runs: [runWithPersisted, runWithEmpty],
+      runCount: 2,
+    });
+    getRun
+      .mockResolvedValueOnce({
+        ...runWithPersisted,
+        enabled: true,
+        result: {
+          enabled: true,
+          runId: 'run-persisted-skills',
+          strategy: 'custom_growth',
+          market: 'cn',
+          analysisSkills: ['growth_quality', 'growth_quality', 'all', 'ALL'],
+          candidateCount: 1,
+          candidates: [
+            { rank: 1, code: '600519', name: '贵州茅台', score: 90, reason: 'persisted', raw: {} },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({
+        ...runWithEmpty,
+        enabled: true,
+        result: {
+          enabled: true,
+          runId: 'run-empty-skills',
+          strategy: 'custom_growth',
+          market: 'cn',
+          analysisSkills: [],
+          candidateCount: 1,
+          candidates: [
+            { rank: 1, code: '000858', name: '五粮液', score: 85, reason: 'explicit empty', raw: {} },
+          ],
+        },
+      });
+
+    render(<StockScreeningPage />);
+    const historyButtons = await screen.findAllByRole('button', { name: /Custom Growth/ });
+    fireEvent.click(historyButtons[0]);
+
+    expect(await screen.findByText('贵州茅台')).toBeInTheDocument();
+    const expandFirst = screen.queryByRole('button', { name: '展开查看' });
+    if (expandFirst) fireEvent.click(expandFirst);
+    fireEvent.click(screen.getByRole('button', { name: '进一步深度分析' }));
+    expect(navigate).toHaveBeenLastCalledWith('/', {
+      state: {
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        autoAnalyze: true,
+        selectionSource: 'screening_result',
+        skills: ['growth_quality'],
+      },
+    });
+
+    fireEvent.click(historyButtons[1]);
+    expect(await screen.findByText('五粮液')).toBeInTheDocument();
+    const expandSecond = screen.queryByRole('button', { name: '展开查看' });
+    if (expandSecond) fireEvent.click(expandSecond);
+    fireEvent.click(screen.getByRole('button', { name: '进一步深度分析' }));
+    expect(navigate).toHaveBeenLastCalledWith('/', {
+      state: {
+        stockCode: '000858',
+        stockName: '五粮液',
+        autoAnalyze: true,
+        selectionSource: 'screening_result',
+      },
+    });
+  });
+
+  it('switches to US market, filters strategies, hides CN hotspots, submits market=us, and renders USD metrics', async () => {
+    getScreeningStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      supportedMarkets: ['cn', 'us'],
+    });
+    getStrategies.mockResolvedValueOnce({
+      enabled: true,
+      strategies: [
+        { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
+        { id: 'us_momentum_quality', name: '美股动量质量', description: 'us desc', category: 'momentum', marketScope: ['us'], analysisSkills: ['bull_trend'] },
+      ],
+      strategyCount: 2,
+    });
+    startScreenTask.mockResolvedValueOnce({
+      taskId: 'us-task-1',
+      traceId: 'us-task-1',
+      status: 'pending',
+      message: '选股任务已提交',
+      strategy: 'us_momentum_quality',
+      market: 'us',
+      maxResults: 3,
+    });
+    getScreenTask.mockResolvedValueOnce({
+      taskId: 'us-task-1',
+      traceId: 'us-task-1',
+      status: 'completed',
+      progress: 100,
+      message: '任务执行完成',
+      result: {
+        enabled: true,
+        runId: 'us-run-101',
+        market: 'us',
+        strategy: 'us_momentum_quality',
+        analysisSkills: ['bull_trend'],
+        snapshotCount: 47,
+        snapshotSource: 'yfinance',
+        snapshotMeta: {
+          market: 'us',
+          provider: 'yfinance',
+          asOf: '2026-12-10',
+          currency: 'USD',
+          universeSource: 'yahoo_sectors',
+          requestedCount: 49,
+          receivedCount: 47,
+          cacheUsed: false,
+          stale: false,
+        },
+        afterFilterCount: 12,
+        candidateCount: 1,
+        candidates: [
+          {
+            rank: 1,
+            code: 'AAPL',
+            name: 'Apple Inc.',
+            industry: 'Consumer Electronics',
+            price: 210.5,
+            changePct: 1.85,
+            amount: 150_000_000,
+            score: 82.4,
+            reason: '高流动性稳步走强',
+            riskLevel: 'low',
+            factorScores: { momentum: 85, liquidity: 90, stability: 72 },
+            raw: {},
+          },
+        ],
+      },
+    });
+
+    render(<StockScreeningPage />);
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+
+    const marketSelect = screen.getByLabelText('市场') as HTMLSelectElement;
+    expect(Array.from(marketSelect.options).map((opt) => opt.value)).toEqual(['cn', 'us']);
+    expect(screen.getByText('热点题材')).toBeInTheDocument();
+
+    fireEvent.change(marketSelect, { target: { value: 'us' } });
+    expect(screen.queryByText('热点题材')).not.toBeInTheDocument();
+    expect(screen.getByText(/Yahoo Finance/)).toBeInTheDocument();
+
+    const strategySelect = screen.getByLabelText('策略') as HTMLSelectElement;
+    expect(Array.from(strategySelect.options).map((opt) => opt.value)).toEqual([
+      'us_momentum_quality',
+      '__custom_strategy__',
+    ]);
+    expect(strategySelect.value).toBe('us_momentum_quality');
+
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenCalledWith({
+        market: 'us',
+        strategy: 'us_momentum_quality',
+        maxResults: 3,
+      }),
+    );
+
+    expect(await screen.findByText('Apple Inc.')).toBeInTheDocument();
+    expect(screen.getByText('210.50 USD')).toBeInTheDocument();
+    expect(screen.getByText(/覆盖 47\/49/)).toBeVisible();
+    expect(screen.getByText(/2026-12-10/)).toBeInTheDocument();
+
+    const expandButton = screen.queryByRole('button', { name: '展开查看' });
+    if (expandButton) fireEvent.click(expandButton);
+    expect(screen.getByText('估算成交额（美元）')).toBeInTheDocument();
+    expect(screen.getByText('1.50 亿美元')).toBeInTheDocument();
+
+    // Switching back to CN restores dual_low and shows CN hotspots section again.
+    fireEvent.change(marketSelect, { target: { value: 'cn' } });
+    expect(screen.getByText('热点题材')).toBeInTheDocument();
+    expect(strategySelect.value).toBe('dual_low');
+  });
+
+  it('replays a historical US screening run cleanly with USD formatting and preserved strategy', async () => {
+    getScreeningStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      supportedMarkets: ['cn', 'us'],
+    });
+    getStrategies.mockResolvedValueOnce({
+      enabled: true,
+      strategies: [
+        { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
+        { id: 'us_liquid_momentum', name: '美股流动性动量', description: 'us desc', category: 'momentum', marketScope: ['us'] },
+      ],
+      strategyCount: 2,
+    });
+    getHistory.mockResolvedValueOnce({
+      enabled: true,
+      runCount: 1,
+      runs: [
+        {
+          runId: 'hist-us-1',
+          strategy: 'us_liquid_momentum',
+          market: 'us',
+          candidateCount: 1,
+          createdAt: '2026-12-10T22:00:00Z',
+        },
+      ],
+    });
+    getRun.mockResolvedValueOnce({
+      enabled: true,
+      runId: 'hist-us-1',
+      strategy: 'us_liquid_momentum',
+      market: 'us',
+      result: {
+        enabled: true,
+        runId: 'hist-us-1',
+        market: 'us',
+        strategy: 'us_liquid_momentum',
+        candidateCount: 1,
+        candidates: [
+          { rank: 1, code: 'COST', name: 'Costco Wholesale', price: 855.25, changePct: -1.2, amount: 180_000_000, score: 78, reason: '稳健消费', raw: {} },
+        ],
+      },
+    });
+
+    render(<StockScreeningPage />);
+    const historyBtn = await screen.findByRole('button', { name: /美股流动性动量/ });
+    fireEvent.click(historyBtn);
+
+    expect(await screen.findByText('Costco Wholesale')).toBeInTheDocument();
+    expect(screen.getByText('855.25 USD')).toBeInTheDocument();
+    expect((screen.getByLabelText('市场') as HTMLSelectElement).value).toBe('us');
+    expect((screen.getByLabelText('策略') as HTMLSelectElement).value).toBe('us_liquid_momentum');
+  });
+
+  it('ignores a delayed US submission response after the user selects a CN history run', async () => {
+    getScreeningStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      supportedMarkets: ['cn', 'us'],
+    });
+    getStrategies.mockResolvedValueOnce({
+      enabled: true,
+      strategies: [
+        { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
+        { id: 'us_liquid_momentum', name: '美股流动性动量', description: 'us desc', category: 'momentum', marketScope: ['us'] },
+      ],
+      strategyCount: 2,
+    });
+    getHistory.mockResolvedValueOnce({
+      enabled: true,
+      runCount: 1,
+      runs: [
+        {
+          runId: 'hist-cn-1',
+          strategy: 'dual_low',
+          market: 'cn',
+          candidateCount: 1,
+          createdAt: '2026-12-10T10:00:00Z',
+        },
+      ],
+    });
+    getRun.mockResolvedValueOnce({
+      enabled: true,
+      runId: 'hist-cn-1',
+      strategy: 'dual_low',
+      market: 'cn',
+      result: {
+        enabled: true,
+        runId: 'hist-cn-1',
+        market: 'cn',
+        strategy: 'dual_low',
+        candidateCount: 1,
+        candidates: [
+          { rank: 1, code: '600519', name: '贵州茅台', price: 1500, changePct: 1.5, amount: 5_000_000_000, score: 85, reason: '稳健龙头', raw: {} },
+        ],
+      },
+    });
+    const delayedUsStart = createDeferred<{
+      taskId: string;
+      traceId: string;
+      status: string;
+      message: string;
+      strategy: string;
+      market: string;
+      maxResults: number;
+    }>();
+    startScreenTask.mockReturnValueOnce(delayedUsStart.promise);
+
+    render(<StockScreeningPage />);
+    const marketSelect = (await screen.findByLabelText('市场')) as HTMLSelectElement;
+    fireEvent.change(marketSelect, { target: { value: 'us' } });
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    // Before delayed US start resolves, user clicks a CN history run.
+    fireEvent.click(await screen.findByRole('button', { name: /双低选股/ }));
+    expect(await screen.findByText('贵州茅台')).toBeInTheDocument();
+    expect(marketSelect.value).toBe('cn');
+
+    // Now the delayed US acceptance arrives; it must NOT hijack polling or replace CN history.
+    await act(async () => {
+      delayedUsStart.resolve({
+        taskId: 'late-us-task',
+        traceId: 'late-us-trace',
+        status: 'pending',
+        message: '已提交',
+        strategy: 'us_liquid_momentum',
+        market: 'us',
+        maxResults: 3,
+      });
+    });
+
+    expect(getScreenTask).not.toHaveBeenCalledWith('late-us-task');
+    expect(screen.getByText('贵州茅台')).toBeInTheDocument();
+    expect(marketSelect.value).toBe('cn');
   });
 });

@@ -8,6 +8,7 @@ DSA 将选股能力作为主项目的一部分维护。实现参考 [AlphaSift](
 - `src/services/screening/strategies/`：随 DSA 版本发布的策略 YAML。
 - `src/services/screening/pipeline.py`：筛选流程的直接入口。
 - `src/services/screening_service.py`：DSA 业务编排，直接调用 pipeline，负责配置、数据源上下文、响应归一化、缓存与错误映射。
+- `src/services/screening_funnel_service.py` 从历史运行提取候选，追加到自选或提交分析任务。
 - `src/storage.py`：使用 DSA 现有 SQLAlchemy/SQLite 基础设施持久化已完成的选股运行，不另建文件数据库。
 - `api/v1/endpoints/screening.py`：`/api/v1/screening` API。
 - `apps/dsa-web/src/api/screening.ts` 与 `StockScreeningPage.tsx`：Web 调用与展示。
@@ -44,8 +45,8 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 
 | 路径 | 方法 | 行为 |
 | --- | --- | --- |
-| `/api/v1/screening/status` | GET | 返回开关、引擎状态、契约版本、参考项目和数据源健康信息 |
-| `/api/v1/screening/strategies` | GET | 返回选股策略 |
+| `/api/v1/screening/status` | GET | 返回开关、引擎状态、契约版本、可用市场列表 `supported_markets`、参考项目和数据源健康信息 |
+| `/api/v1/screening/strategies` | GET | 返回可用选股策略及有效归一化权重 `factor_weights`、实际生效硬过滤 `active_filters`、`requires_daily_features` 与 `style` 元数据 |
 | `/api/v1/screening/hotspots` | GET | 读取缓存或显式刷新热点题材 |
 | `/api/v1/screening/hotspots/{topic}` | GET | 返回题材路线、成分股与核心股；`include_search=true` 时按需搜索近期消息 |
 | `/api/v1/screening/screen/check` | POST | 用调用方提供的单条快照，逐项检查策略硬过滤条件；不抓取行情 |
@@ -54,9 +55,17 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 | `/api/v1/screening/screen/tasks/{task_id}` | GET | 查询任务进度、错误或最终结果 |
 | `/api/v1/screening/history` | GET | 按策略、市场查询最近完成的选股运行摘要 |
 | `/api/v1/screening/history/{run_id}` | GET | 读取一条持久化的完整选股结果 |
+| `/api/v1/screening/runs/{run_id}/promote-watchlist` | POST | 将排名靠前的候选追加到自选，`top_n` 默认 10，上限 30 |
+| `/api/v1/screening/runs/{run_id}/analyze-top` | POST | 为排名靠前的候选提交异步分析任务，`top_n` 默认 5，上限 10 |
 | `/api/v1/screening/source-history` | GET | 汇总历史运行中的快照源命中、错误和降级次数 |
 
 后台任务使用 `report_type=screening_screen`，Web 会保存活动任务 ID，并在页面恢复时继续轮询。任务状态会分别提示全市场快照、候选上下文、LLM 重排、最终评分和新闻事件增强等阶段；完成后的结果同时写入 DSA 数据库，因此服务重启后仍可按 `run_id` 查询。新运行的同步/后台响应及历史详情保留 `strategy_version`、`strategy_category` 和 `effective_factor_weights`，记录执行时的策略版本、类别和实际归一化因子权重；旧记录不回填，也不依据升级后的策略文件改写历史。
+
+`/api/v1/screening/strategies` 返回目录中每条策略当前的有效归一化权重 `factor_weights`（由评分器 `normalized_factor_weights` 推导，省略零权重及评分器不识别的占位因子键，并包含未配置自定义权重时的默认组合；与每次运行持久化保存当时快照权重的 `effective_factor_weights` 相互独立—运行快照仍保留显式零权重），并跳过已停用的空白名单过滤条件以输出实际生效的 `active_filters`、日线依赖 `requires_daily_features` 与风格字段 `style`（自定义 YAML 中的 `tech_weight` 与可识别的 `factor_weights` 保持对加引号有限数字字符串及 YAML 1.1 布尔值如 `off`/`false`/`true` 转为 `0.0`/`1.0` 的兼容解析；未知或占位键如 `legacy_note`、空键仍原样保留在原始 `factor_weights` 中不报错，而在评分、目录展示和管线同分排序时被忽略。评分回退区分两种情形：未配置或空 `factor_weights` 时按 `tech_weight` 推导五因子默认权重并保留默认同分因子排序；仅配置未知占位键或有效权重和 `<= 0` 的非空 `factor_weights` 时，评分器沿用内置等偏重回退 `value 0.4 / liquidity 0.2 / momentum 0.2 / activity 0.2` 且管线同分排序保持按 `screen_score` 与股票代码升序；当策略已显式配置非空 `factor_weights` 时，未使用到的遗留非法或超界溢出 `tech_weight` 会回退默认值 `0.35`，而其余不可解析、非有限或超界溢出权重及异常策略文件会在单文件加载阶段被记录并隔离，不阻断同目录其他正常策略）。Web 选股页据此展示策略因子权重画像，并支持按代码/名称/行业与风险等级过滤候选、严格按显式纯因子综合分（`screenScore`，区别于混排终分 `score`；缺少 `screenScore` 的历史或旧候选稳定排在有分候选之后，整批均缺少时保留原序）、AI 评分、涨跌幅或单因子排序、最多 3 只候选横向对比及按当前可见顺序导出防公式注入 CSV（缺少 `screenScore` 时在 CSV 纯因子综合分列留空，不回填 `score`）。
+
+两个候选入口都要求开启 `SCREENING_ENABLED`，关闭时返回 HTTP 403。`run_id` 对应的历史记录缺失时返回 HTTP 404。晋升响应中的 `added` 列出本次新增代码，`already_present` 列出已有代码。晋升保留已登记指数的身份，美股类别股以 `BRK.B` 形式写入自选，`BAC-PL` 等带两字母后缀的 Yahoo 代码保留连字符。首页可直接批量分析含旧格式 `BRK-B` 的自选。Web 和桌面端的自选操作按资产身份区分同码指数和个股，包括使用旧 `.SS` 后缀的上证指数。共用配置文件的 API worker 通过相邻的锁文件串行校验和写入，配置文件所在目录需可写。晋升或首页编辑遇到版本冲突会重新读取自选，最多尝试 4 次，持续冲突时返回 HTTP 409。
+
+两个入口都可在 JSON 请求体中指定 `top_n`。`analyze-top` 还接受 `report_type`，默认 `detailed`，也可选择 `simple`、`full` 或 `brief`，并优先复用该次选股运行持久化保存的 `analysis_skills` 快照（去重并按已安装技能校验；显式为空时保持 `skills=None`，不受后续策略目录修改影响，旧历史记录则兼容回退按策略名解析）。若当前部署显式关闭 Agent（`AGENT_MODE=false`）或仅配置普通文本生成通道（如 Hermes-only / 本地 CLI 生成后端），深度分析会自动保持普通生成链路并继续注入对应技能提示词，不会强制切换 Agent 导致失败。接口返回 HTTP 200 时仍需检查逐股结果。用 `submitted` 中的 `task_id` 轮询 `GET /api/v1/analysis/status/{task_id}`。`duplicates` 列出已有活动任务的候选，`failed` 列出提交失败的候选和错误。`failed` 非空时 `ok` 为 `false`，已提交任务继续运行。
 
 ## 单股条件检查（提供快照）
 
@@ -125,7 +134,7 @@ Web 会在浏览器本地生成一个不含用户信息的匿名种子，并随�
 
 | 数据 | 位置 | 有效期/行为 |
 | --- | --- | --- |
-| 全市场快照 | `data/screening/snapshot.last_good.json` | 默认 5 分钟内直接复用且不标记 fallback；过期后请求实时源，实时源全部失败时仍可按最大陈旧时间约束回退并标记 stale/fallback |
+| 全市场快照 | `data/screening/snapshot.last_good.json`（A 股）/ `data/screening/snapshot.last_good.us.json`（美股） | 默认 5 分钟内直接复用且不标记 fallback；过期后请求实时源，实时源全部失败时仍可按最大陈旧时间约束回退并标记 stale/fallback；美股缓存额外按市场、股票池哈希与目标已完成交易日校验，不跨市场、不跨交易日复用 |
 | 个股日 K | `data/screening/daily_history/` | 按代码、来源和回看窗口分键，默认 TTL 24 小时，并核验最新已收盘交易日及缓存获取时段；刷新失败时可使用旧数据并标记 stale |
 | 行业/概念映射 | `data/screening/industry_provider_cache/` | 默认 TTL 24 小时，并保存板块热度历史用于趋势计算 |
 | 热点列表与历史 | `data/screening/hotspots.json`、`hotspot.history.jsonl` | 显式刷新写入；实时失败时回退最近可用快照 |
@@ -150,6 +159,16 @@ Web 会在浏览器本地生成一个不含用户信息的匿名种子，并随�
 
 选股运行历史目前用于复现名单与诊断；已有 `BacktestService` 的候选来自单股分析历史，并未直接评估 `screening_runs`。直接按选股运行进行 T+N 评估仍需接入现有回测链路，保存策略元数据本身不代表已完成收益验证。
 
+## 美股选股说明
+
+- **候选详情**　近期动态只在有行情、新闻或公告等内容时显示。模型推测单列。详情和对比按本次保存的正权重筛选因子，缺少权重的历史记录保持原样。中文界面支持用中文或英文行业名检索美股。
+- **默认策略**　Web 和 API 选择美股且未指定策略时使用 `us_momentum_quality`。按 AlphaSift 的 11 个 Yahoo 行业分页扫描美国市场美元股票，股票池市值门槛为 10 亿美元，单个行业最多取 1,000 条。仅接受目标已完成交易日的常规交易报价。覆盖数为有效去重数与源端报告数量之比，不能视为全市场覆盖率。
+- **筛选与排序**　股价至少 5 美元、市值至少 20 亿美元、估算成交额至少 2,000 万美元、日涨跌幅 −6% 至 10%。动量、估值、流动性、活跃度、稳定性、反转分别占 34%、8%、20%、18%、16%、4%。在 5 到 30 个样本之间，动量、反转、活跃度和稳定性逐步切换到横截面百分位。量比参考 10 日或 3 个月均量，换手率用估算成交额除以市值近似。最终按行业最多保留 2 只，可能少于请求数量。
+- **股票池和回退**　设置 `SCREENING_US_TICKERS` 时始终使用自定义池，跳过行业扫描。行业快照独立缓存为 `snapshot.last_good.us.sectors.json`。超时、缺行业、覆盖低于一半或数据日期不符时优先使用同一已收盘交易日的有效缓存。无可用行业快照或指定自定义股票池时，改用 `us_liquid_momentum`（量价策略），结果返回实际策略与 `snapshot_meta.strategy_fallback`，页面展示降级提示。单股检查只应用请求策略，缺市值不能通过质量筛选。
+- **量价策略**　可直接选择 `us_liquid_momentum`。优先使用自定义池，否则使用内置 49 只样本。仅按价格、估算成交额、涨跌幅和量比筛选，不设市值与行业上限。与 A 股默认 `dual_low` 隔离，市场和策略不匹配时返回 422。
+- **量价数据源、权限与限流**：使用请求隔离的 `yfinance` `Ticker.history`（每批最多 25 只，不共享进程全局 `yf.download` 状态）读取最近已完成美股交易日未复权收盘价与成交量，并核验上一交易日收盘与有效交易日历（避免缺 bar 拼出跨日涨跌幅）；无需额外 Yahoo API Key，仅供个人投研参考。开启 `DAILY_ENRICH_ENABLED=true` 时，美股日线特征亦强制截断至快照 `as_of` 已收盘交易日。遇到 HTTP 429 或超时时立即停止后续任务、记录源降级，不覆盖健康的 `snapshot.last_good.us.json` 缓存，并在存在更高覆盖率同日缓存时优先回退。`snapshot.last_good.us.json` 为可随时重建的本地一次性快照缓存（不纳入桌面端跨版本迁移清单），仅在市场、股票池哈希和目标交易日（或日历降级窗口）校验通过时复用。
+- **市场隔离与展示**：美股运行自动跳过 A 股 ST 过滤（避免误杀 `COST` 等代码）、A 股行业/概念源、A 股热点面板与默认国内板块集中度惩罚；短名单候选复用现有 DSA 实时行情与基本面适配器补全公司名称与板块/行业。Web 与桌面端选股页按后端能力展示可选市场、自动联动策略列表、隐藏 A 股热点区，并按美元展示现价、估算成交额、样本覆盖与数据日期（`snapshot_meta`）。
+
 ## 两类策略的边界
 
 DSA 中存在两类用途不同的策略文件：
@@ -159,13 +178,13 @@ DSA 中存在两类用途不同的策略文件：
 | `src/services/screening/strategies/*.yaml` | 从全市场筛出哪些候选 | `src/services/screening/strategy.py` | 快照过滤、因子评分、风险和排序 |
 | `strategies/*.yaml` | 对单只股票如何分析和形成结论 | `src/agent/skills/base.py` | DSA Agent/报告分析 |
 
-即使 `shrink_pullback`、`volume_breakout` 同名，两者也使用不同目录、Schema 和 loader，不会相互覆盖。筛选策略可通过 `analysis_skills` 声明下一阶段建议使用的分析 skill；Web 的“进一步深度分析”会显式携带这些 skill。未声明映射的筛选策略继续使用用户当前选择或默认分析策略，不做含义不可靠的强行映射。
+即使 `shrink_pullback`、`volume_breakout` 同名，两者也使用不同目录、Schema 和 loader，不会相互覆盖。筛选策略可通过 `analysis_skills` 声明下一阶段建议使用的分析 skill；每次选股运行都会在持久化结果中固化当次去重后的 `analysis_skills` 快照，供 Web 的“进一步深度分析”、`POST /api/v1/screening/runs/{run_id}/analyze-top` 批量分析及后置 `dsa` 分析器一致复用，避免后续修改策略目录导致同一运行漂移；执行端会自动过滤未安装的技能 ID，并在无可用 Agent 工具路由或显式 `AGENT_MODE=false` 时自动保持普通生成链路继续应用技能提示词。未声明映射的自定义筛选策略继续使用用户当前选择或默认分析策略，不做含义不可靠的强行映射。
 
 ## DSA 原生能力复用
 
 - 行情：日 K 优先调用 DSA `DataFetcherManager`，无结果才进入筛选模块自己的多源 fallback；最终候选继续补 DSA 实时行情。
 - 基本面与资讯：最终候选复用 DSA 基本面上下文和 `SearchService`；资本流向来自 DSA 基本面上下文，重要公告/业绩/减持事件调用 DSA `search_stock_events`，热点消息搜索沿用其数据源优先级、时效过滤、缓存和同请求合并，仅将真实供应商调用隔离到可终止子进程，不重复维护独立资讯入口。
-- 模型：沿用 DSA LiteLLM 模型、渠道、fallback、base URL、额外 headers、超时和 token 配置。
+- 模型：沿用 DSA LiteLLM 模型、渠道、fallback、base URL、额外 headers 与超时配置。重排输出上限由 `LLM_MAX_TOKENS` 控制（默认 2048）：候选池超过 3 只时只要求排序和评分下游必需字段（`code`/`llm_score`/`confidence`/`sector`/`theme`/`reason`/`risk`/`catalysts`/`risk_flags`）。实测（`deepseek/deepseek-flash`，默认 60s 超时）：6 只与 12 只候选在 2048 下正常返回（约 7s / 10s，覆盖率 1.0）；30 只候选在 4096 下仍截断失败。仅当确认响应因输出截断失败（如 `finish_reason=length`）且端点仍有上下文/输出余量时，才需要按模型上调该值；推理型模型会先消耗思考 token，调高预算也会拉长单次耗时。
 - 任务与页面：复用 DSA 后台任务队列、Web 轮询和桌面端同源 Web 资源。
 - 存储与后续分析：运行结果写入 DSA 数据库；候选可进入 DSA 原生单股分析并携带策略 skill。
 
@@ -203,11 +222,12 @@ AlphaSift 是参考来源，不是自动同步源。更新时应：
 2. 比较 `src/services/screening/` 的 DSA 特有修改，按模块选择性移植；
 3. 更新衍生文件头、`REFERENCE_REVISION` 和 `THIRD_PARTY_NOTICES.md`；
 4. 检查 pipeline、API/Web 字段、数据源降级、策略资源与冻结打包；
-5. 更新本文档和 `docs/CHANGELOG.md`，完成后端、Web、Docker/桌面验证。
+5. 更新本文档，在 PR 中说明选股行为的变化，完成后端、Web、Docker/桌面验证。
 
 ## 回滚
 
 - 业务回滚：设置 `SCREENING_ENABLED=false` 并重启；普通个股分析、报告、通知和问股不受影响。
+- 晋升写入的 `STOCK_LIST` 会继续供定时分析和自选告警使用。要撤销一次晋升，可在基础设置的 `STOCK_LIST` 中移除该次响应 `added` 里的代码，保留原有自选和之后的编辑。
 - 代码回滚：revert 引入选股引擎的提交并重建后端、Docker 与桌面产物。
 - 数据回滚：如需保留选股缓存和运行历史，先备份 `data/screening/` 与 DSA 数据库；代码回滚不会主动删除 `screening_runs` 用户数据。
 
