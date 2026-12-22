@@ -1435,8 +1435,8 @@ def market_review_get_alias(review_date: str):
 
 
 @router.delete("/hot-analysis/market-review/{review_date}")
-def market_review_delete_alias(review_date: str):
-    return market_review_delete(review_date)
+def market_review_delete_alias(review_date: str, request: Request = None):
+    return market_review_delete(review_date, request=request)
 
 
 # ---- 原生 /market-review/* 路径（保留） ----
@@ -1580,9 +1580,28 @@ def market_review_get(review_date: str):
     return _normalize_stored_review(review)
 
 
+def _require_superadmin_when_auth_enabled(request: Optional[Request], action: str) -> None:
+    """Global market reviews are shared by all accounts: deleting one is superadmin-only
+    once authentication is enabled. Local (auth-disabled) mode keeps legacy behavior."""
+    if request is None:
+        return
+    principal = getattr(getattr(request, "state", None), "current_user", None)
+    if principal is None:
+        try:
+            from core import shared_auth
+            if not shared_auth.is_auth_enabled():
+                return
+        except Exception:
+            pass
+        raise HTTPException(401, f"请先登录后{action}")
+    if getattr(principal, "role", None) != "superadmin":
+        raise HTTPException(403, f"仅超级管理员可以{action}")
+
+
 @router.delete("/market-review/{review_date}")
-def market_review_delete(review_date: str):
+def market_review_delete(review_date: str, request: Request = None):
     review_date = _safe_review_date(review_date)
+    _require_superadmin_when_auth_enabled(request, "删除大盘复盘")
     if not db_history.delete_market_review(review_date):
         raise HTTPException(404, f"{review_date} 复盘不存在")
     return {"deleted": review_date}

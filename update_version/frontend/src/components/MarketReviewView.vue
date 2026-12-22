@@ -27,6 +27,10 @@ import {
   type MarketReviewBatchResponse,
 } from '../api/hotAnalysis'
 import { extractErrorMessage } from '../utils/formatters'
+import { useAccount } from '../composables/useAccount'
+
+// 全局大盘复盘是共享资源：删除仅超级管理员可见/可执行（后端同样强制）。
+const { currentUser } = useAccount()
 
 const emit = defineEmits<{ (e: 'back'): void }>()
 
@@ -313,13 +317,16 @@ function buildHistoryColumns() {
       width: 180,
       render(row: MarketReviewItem) {
         // ★ 修复(H4)：删除无确认 → 包 NPopconfirm，误删一天复盘不可恢复
-        return h(NSpace, { size: 'small' }, () => [
+        const actions = [
           h(NButton, { size: 'tiny', secondary: true, onClick: () => viewItem(row.review_date) }, () => '查看'),
-          h(NPopconfirm, { onPositiveClick: () => handleDelete(row.review_date) }, {
+        ]
+        if (currentUser.value?.role === 'superadmin') {
+          actions.push(h(NPopconfirm, { onPositiveClick: () => handleDelete(row.review_date) }, {
             trigger: () => h(NButton, { size: 'tiny', type: 'error', secondary: true }, () => '删除'),
             default: () => `确定删除 ${row.review_date} 复盘？此操作不可恢复。`,
-          }),
-        ])
+          }))
+        }
+        return h(NSpace, { size: 'small' }, () => actions)
       },
     },
   ]

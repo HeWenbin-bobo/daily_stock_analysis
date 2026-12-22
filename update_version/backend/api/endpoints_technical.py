@@ -324,12 +324,15 @@ def llm_insight(payload: Dict[str, Any], request: Request):
         user_msg += f"\n用户附加问题: {extra_prompt}\n"
 
     try:
+        principal = getattr(getattr(request, "state", None), "current_user", None) if request else None
+        owner = getattr(getattr(request, "state", None), "user_id", None) if principal is not None else None
         result = llm.chat(
             user_msg,
             system=system_prompt,
             task_complexity="simple",
             task_type="technical_insight",
             max_tokens=800,
+            user_id=owner,
         )
     except Exception as exc:
         logger.exception("llm_insight chat failed for %s", code)

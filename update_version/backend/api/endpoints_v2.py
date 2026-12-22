@@ -422,9 +422,19 @@ def alerts_bulk_toggle(payload: dict, request: Request):
     missing = [rid for rid, r in zip(rule_ids, rules) if r is None]
     if missing:
         raise HTTPException(404, f"rule 不存在: {missing}")
-    # 取 effective uid
+    # 会话身份是唯一可信来源（无会话的本地模式才回落 payload.user_id）。
+    principal = getattr(request.state, "current_user", None) if request else None
     server_uid = getattr(request.state, "user_id", None) if request else None
-    effective_uid = server_uid or payload.get("user_id")
+    if principal is not None:
+        if getattr(principal, "role", None) == "superadmin":
+            effective_uid = None
+        else:
+            claimed = payload.get("user_id")
+            if claimed and claimed != server_uid:
+                raise HTTPException(403, "无权以他人身份操作规则")
+            effective_uid = server_uid
+    else:
+        effective_uid = server_uid or payload.get("user_id")
     if effective_uid:
         # 找到不属于 effective_uid 的 rule
         foreign = [r["id"] for r in rules if r.get("user_id") != effective_uid]
@@ -523,12 +533,14 @@ def _read_scope_user_id(request: Optional[Request], claimed_user_id: Optional[st
         if header_uid and claimed_user_id and claimed_user_id != header_uid:
             raise HTTPException(403, "无权读取他人数据")
         return claimed_user_id or header_uid
+    if getattr(principal, "role", None) == "superadmin":
+        if claimed_user_id in (None, ""):
+            return None  # no filter: superadmin audits all accounts
+        return claimed_user_id
     if claimed_user_id in (None, "", "api_test_user", "web_user"):
         return request.state.user_id
     if claimed_user_id == request.state.user_id:
         return request.state.user_id
-    if getattr(principal, "role", None) == "superadmin":
-        return claimed_user_id
     raise HTTPException(403, "无权读取他人数据")
 
 
@@ -674,7 +686,7 @@ def get_backtest_result(result_id: int, request: Request = None, user_id: str = 
 
 
 @router.post("/backtest/compare-results")
-def compare_backtest_results(payload: dict):
+def compare_backtest_results(payload: dict, request: Request = None):
     """★ v2 audit: 策略结果对比 A vs B"""
     a_id = payload.get("result_id_a")
     b_id = payload.get("result_id_b")
@@ -684,6 +696,13 @@ def compare_backtest_results(payload: dict):
     #   （实测 `{"result_id_a":[1]}` → 500 "type 'list' is not supported"）。
     a_id = _coerce_int(a_id, "result_id_a")
     b_id = _coerce_int(b_id, "result_id_b")
+    # ★ 探索期修复(IDOR)：对比接口能读到两个 result 的全部指标，必须像单条
+    #   读取一样校验归属（此前任何人猜 result_id 即可比对他人结果）。
+    #   不存在的 id 保持旧行为（200 + error 载荷），只有真实存在且属于他人时 403。
+    for result_id in (a_id, b_id):
+        row = be.get_result(result_id)
+        if row:
+            _check_resource_owner(request, None, row.get("user_id"))
     return be.compare_backtest_results(a_id, b_id)
 
 
@@ -780,13 +799,19 @@ def apply_hyperopt_params(run_id: int, payload: dict, request: Request):
 
 # ★ P2：清理脏 run（防 API 超时留永久 running 记录）
 @router.post("/backtest/hyperopt/cleanup")
-def cleanup_hyperopt_runs(payload: dict):
+def cleanup_hyperopt_runs(payload: dict, request: Request = None):
     """把超过 stale 秒数仍 running 的 run 标记 interrupted（默认 1 小时）。
 
     ★ 探索期修复：`float(payload.get(...))` 未捕获异常 ——
       `{"stale_seconds": "abc"}` 与 `{"stale_seconds": null}` 都抛 TypeError/ValueError
       → 500（实测）。`null` 尤其容易触发：前端把未填字段序列化成 null。
     """
+    if request is not None and _auth_enabled_for_guard():
+        _require_superadmin(
+            request,
+            unauthorized="请先登录后清理参数优化任务",
+            forbidden="仅超级管理员可以清理全局参数优化任务",
+        )
     raw = payload.get("stale_seconds", 3600)
     if raw is None or raw == "":
         stale = 3600.0
@@ -1267,18 +1292,31 @@ async def llm_chat(payload: dict, request: Request):
     task_type = payload.get("task_type", "general")
     if not isinstance(task_type, str):
         raise HTTPException(400, "task_type 必须是字符串")
+    # 计费归属：会话身份优先，禁止把用量记到他人名下（无会话的本地模式才回落 payload）。
+    principal = getattr(request.state, "current_user", None) if request else None
+    if principal is not None:
+        owner = request.state.user_id
+    else:
+        owner = payload.get("user_id")
     return await asyncio.to_thread(
         llm.chat,
         prompt,
         system=system,
         task_complexity=complexity,
-        user_id=payload.get("user_id"),
+        user_id=owner,
         task_type=task_type,
     )
 
 
 @router.get("/cron/jobs")
-def cron_jobs():
+def cron_jobs(request: Request = None):
+    """调度器全部任务（含内置任务，跨用户；仅超管可见）。"""
+    if request is not None and _auth_enabled_for_guard():
+        _require_superadmin(
+            request,
+            unauthorized="请先登录后查看定时任务",
+            forbidden="仅超级管理员可以查看全局定时任务",
+        )
     return {"jobs": cron_mod.list_jobs()}
 
 
@@ -1354,7 +1392,35 @@ def cron_user_jobs_remove(job_id: str, request: Request, user_id: str = ""):
 
 
 @router.get("/cron/run-log")
-def cron_run_log(job_id: Optional[str] = None, limit: int = Query(50, ge=1, le=500)):
+def cron_run_log(job_id: Optional[str] = None, limit: int = Query(50, ge=1, le=500),
+                 request: Request = None):
+    """cron 执行日志。
+
+    普通用户只能看到自己名下的定时任务（cron_user_jobs / scheduled_tasks）的日志；
+    超管（或无会话的本地模式）可看全部。
+    """
+    principal = getattr(getattr(request, "state", None), "current_user", None) if request else None
+    if principal is not None and getattr(principal, "role", None) != "superadmin":
+        uid = request.state.user_id
+        own_job_ids = {j.get("job_id") for j in cron_mod.list_user_jobs(uid)}
+        # 用户自建定时任务（scheduled_tasks）走 user_scheduled_<id> 的 job_id
+        try:
+            import importlib.util as _ilu
+            from pathlib import Path as _Path
+            _v2_root = _Path(__file__).resolve().parents[3]
+            _spec = _ilu.spec_from_file_location(
+                "v2_root_db_history_cronlog", _v2_root / "db" / "history.py"
+            )
+            _hist = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_hist)
+            for task in _hist.get_scheduled_tasks(uid):
+                own_job_ids.add(f"user_scheduled_{task['id']}")
+        except Exception:
+            pass
+        logs = cron_mod.list_run_log(job_id, limit) if job_id else cron_mod.list_run_log(None, 500)
+        if job_id and job_id not in own_job_ids:
+            return {"logs": []}
+        return {"logs": [row for row in logs if row.get("job_id") in own_job_ids][:limit]}
     return {"logs": cron_mod.list_run_log(job_id, limit)}
 
 
@@ -1391,6 +1457,9 @@ def audit_recent(user_id: Optional[str] = None, action: Optional[str] = None,
     现在：普通用户只看自己的；超管可看全部。
     """
     effective = _read_scope_user_id(request, user_id)
+    # Superadmin passes no explicit user_id -> _read_scope_user_id returns None
+    # which means "no filter" in audit.list_recent. An explicit empty string
+    # from a query parameter is the legacy '' bucket, not "all".
     return {"logs": audit.list_recent(effective, action, limit)}
 
 
@@ -1501,7 +1570,18 @@ def audit_stats(days: int = Query(7, ge=1, le=90), request: Request = None):
 # 数据源缓存管理
 # ============================================================================
 @router.post("/data/cache/clear")
-def data_cache_clear():
+def data_cache_clear(request: Request = None):
+    """清空全进程行情缓存（影响所有用户，仅超管可执行）。
+
+    无会话的显式本地模式（ADMIN_AUTH_ENABLED=false）保留旧行为；启用认证后
+    必须带超管会话。
+    """
+    if request is not None and _auth_enabled_for_guard():
+        _require_superadmin(
+            request,
+            unauthorized="请先登录后清理数据缓存",
+            forbidden="仅超级管理员可以清理全局数据缓存",
+        )
     from core import data_source as ds
     ds.clear_cache()
     return {"cleared": True, "ts": datetime.now().isoformat()}
@@ -1768,10 +1848,13 @@ def portfolio_p0_list_accounts(request: Request = None):
     if principal is None:
         return {"accounts": accounts}
     is_superadmin = getattr(principal, "role", None) == "superadmin"
+    if is_superadmin:
+        # Superadmin audits every account, including legacy rows without owner.
+        return {"accounts": accounts}
     owner = _read_scope_user_id(request, None)
     return {"accounts": [
         a for a in accounts
-        if a.get("owner_id") == owner or (a.get("owner_id") is None and is_superadmin)
+        if a.get("owner_id") == owner
     ]}
 
 
@@ -1951,6 +2034,15 @@ def portfolio_p0_snapshot(
 # ============================================================================
 # LLM 设置（Web 界面直接配置自定义模型 + API key；敏感字段脱敏防窥）
 # ============================================================================
+def _auth_enabled_for_guard() -> bool:
+    """True when shared authentication is enabled (guards apply)."""
+    try:
+        from core import shared_auth
+        return bool(shared_auth.is_auth_enabled())
+    except Exception:
+        return True
+
+
 def _require_superadmin(
     request: Request,
     *,

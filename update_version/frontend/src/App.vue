@@ -523,7 +523,12 @@ const textSecondary = 'var(--text-secondary)'
         <MonitorCenterView />
       </div>
       <div v-if="viewMode === 'settings'">
-        <SettingsView v-if="currentUser?.role === 'superadmin'" />
+        <template v-if="currentUser?.role === 'superadmin'">
+          <SettingsView />
+          <div style="margin-top: 16px">
+            <AccountSettingsView />
+          </div>
+        </template>
         <AccountSettingsView v-else />
       </div>
     </div>
