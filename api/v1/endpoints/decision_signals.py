@@ -6,9 +6,10 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Security
+from fastapi import APIRouter, HTTPException, Query, Request, Security
 from fastapi.security import APIKeyCookie
 
+from api.deps import read_scope_user_id, require_owner_or_superadmin, write_owner_user_id
 from api.v1.schemas.common import ErrorResponse
 from api.v1.schemas.decision_signals import (
     DecisionSignalCreateRequest,
@@ -118,10 +119,14 @@ def _guardrail_blocked(exc: DecisionSignalReassessGuardrailBlockedError) -> HTTP
     ),
     operation_id="createDecisionSignal",
 )
-def create_signal(request: DecisionSignalCreateRequest) -> DecisionSignalMutationResponse:
+def create_signal(
+    request: DecisionSignalCreateRequest,
+    http_request: Request = None,
+) -> DecisionSignalMutationResponse:
     service = DecisionSignalService()
     try:
         payload = request.model_dump(exclude_unset=True)
+        payload["user_id"] = write_owner_user_id(http_request)
         return DecisionSignalMutationResponse(**service.create_signal(payload))
     except DecisionSignalStorageError as exc:
         raise _internal_error("Create decision signal failed", exc)
@@ -175,6 +180,7 @@ def list_signals(
     ),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request: Request = None,
 ) -> DecisionSignalListResponse:
     service = DecisionSignalService()
     try:
@@ -198,6 +204,7 @@ def list_signals(
                 account_id=account_id,
                 page=page,
                 page_size=page_size,
+                user_id=read_scope_user_id(request),
             )
         )
     except DecisionSignalStorageError as exc:
@@ -271,6 +278,7 @@ def list_outcomes(
     outcome: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request: Request = None,
 ) -> DecisionSignalOutcomeListResponse:
     service = DecisionSignalOutcomeService()
     try:
@@ -283,6 +291,7 @@ def list_outcomes(
                 outcome=outcome,
                 page=page,
                 page_size=page_size,
+                user_id=read_scope_user_id(request),
             )
         )
     except ValueError as exc:
@@ -308,6 +317,7 @@ def get_outcome_stats(
     horizons: Optional[List[str]] = Query(None),
     engine_version: Optional[str] = Query(None),
     statuses: Optional[List[str]] = Query(None),
+    request: Request = None,
 ) -> DecisionSignalOutcomeStatsResponse:
     service = DecisionSignalOutcomeService()
     try:
@@ -316,6 +326,7 @@ def get_outcome_stats(
                 horizons=horizons,
                 engine_version=engine_version,
                 statuses=statuses,
+                user_id=read_scope_user_id(request),
             )
         )
     except ValueError as exc:
@@ -371,7 +382,10 @@ def get_stock_review(
     ),
     operation_id="reassessDecisionSignalPreview",
 )
-def reassess_signal(request: DecisionSignalReassessRequest) -> DecisionSignalReassessResponse:
+def reassess_signal(
+    request: DecisionSignalReassessRequest,
+    http_request: Request = None,
+) -> DecisionSignalReassessResponse:
     service = DecisionSignalReassessService()
     try:
         return DecisionSignalReassessResponse(
@@ -379,6 +393,7 @@ def reassess_signal(request: DecisionSignalReassessRequest) -> DecisionSignalRea
                 source_report_id=request.source_report_id,
                 decision_profile=request.decision_profile,
                 persist=request.persist,
+                request=http_request,
             )
         )
     except DecisionSignalSourceReportNotFoundError as exc:
@@ -410,6 +425,7 @@ def get_latest_active(
     stock_code: str,
     market: Optional[str] = Query(None, description="Optional market filter: cn/hk/us/jp/kr/tw/au"),
     limit: int = Query(1, ge=1, le=100),
+    request: Request = None,
 ) -> DecisionSignalListResponse:
     service = DecisionSignalService()
     try:
@@ -418,6 +434,7 @@ def get_latest_active(
                 stock_code=stock_code,
                 market=market,
                 limit=limit,
+                user_id=read_scope_user_id(request),
             )
         )
     except DecisionSignalStorageError as exc:
@@ -441,14 +458,18 @@ def get_latest_active(
     description="按 ID 查询单条 DecisionSignal；读取前会执行懒过期。",
     operation_id="getDecisionSignal",
 )
-def get_signal(signal_id: int) -> DecisionSignalItem:
+def get_signal(signal_id: int, request: Request = None) -> DecisionSignalItem:
     service = DecisionSignalService()
     try:
-        return DecisionSignalItem(**service.get_signal(signal_id))
+        row = service.get_signal(signal_id)
+        require_owner_or_superadmin(request, row.get("user_id"))
+        return DecisionSignalItem(**row)
     except DecisionSignalNotFoundError as exc:
         raise _not_found(exc)
     except DecisionSignalStorageError as exc:
         raise _internal_error("Get decision signal failed", exc)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise _internal_error("Get decision signal failed", exc)
 
@@ -466,10 +487,12 @@ def get_signal(signal_id: int) -> DecisionSignalItem:
     description="返回指定 signal_id 在当前 engine_version 下的后验结果。",
     operation_id="listDecisionSignalOutcomesBySignal",
 )
-def list_signal_outcomes(signal_id: int) -> DecisionSignalOutcomeListResponse:
+def list_signal_outcomes(signal_id: int, request: Request = None) -> DecisionSignalOutcomeListResponse:
     service = DecisionSignalOutcomeService()
     try:
-        return DecisionSignalOutcomeListResponse(**service.list_signal_outcomes(signal_id))
+        return DecisionSignalOutcomeListResponse(
+            **service.list_signal_outcomes(signal_id, user_id=read_scope_user_id(request))
+        )
     except DecisionSignalNotFoundError as exc:
         raise _not_found(exc)
     except Exception as exc:
@@ -489,10 +512,12 @@ def list_signal_outcomes(signal_id: int) -> DecisionSignalOutcomeListResponse:
     description="没有反馈时返回 feedback_value=null；信号不存在时返回 404。",
     operation_id="getDecisionSignalFeedback",
 )
-def get_feedback(signal_id: int) -> DecisionSignalFeedbackItem:
+def get_feedback(signal_id: int, request: Request = None) -> DecisionSignalFeedbackItem:
     service = DecisionSignalOutcomeService()
     try:
-        return DecisionSignalFeedbackItem(**service.get_feedback(signal_id))
+        return DecisionSignalFeedbackItem(
+            **service.get_feedback(signal_id, user_id=read_scope_user_id(request))
+        )
     except DecisionSignalNotFoundError as exc:
         raise _not_found(exc)
     except Exception as exc:
@@ -513,7 +538,11 @@ def get_feedback(signal_id: int) -> DecisionSignalFeedbackItem:
     description="按 signal_id upsert 最新 useful/not_useful 反馈。",
     operation_id="putDecisionSignalFeedback",
 )
-def put_feedback(signal_id: int, request: DecisionSignalFeedbackRequest) -> DecisionSignalFeedbackItem:
+def put_feedback(
+    signal_id: int,
+    request: DecisionSignalFeedbackRequest,
+    http_request: Request = None,
+) -> DecisionSignalFeedbackItem:
     service = DecisionSignalOutcomeService()
     try:
         return DecisionSignalFeedbackItem(
@@ -523,6 +552,7 @@ def put_feedback(signal_id: int, request: DecisionSignalFeedbackRequest) -> Deci
                 reason_code=request.reason_code,
                 note=request.note,
                 source=request.source,
+                user_id=read_scope_user_id(http_request),
             )
         )
     except DecisionSignalNotFoundError as exc:
@@ -551,9 +581,15 @@ def put_feedback(signal_id: int, request: DecisionSignalFeedbackRequest) -> Deci
     ),
     operation_id="updateDecisionSignalStatus",
 )
-def update_status(signal_id: int, request: DecisionSignalStatusUpdateRequest) -> DecisionSignalItem:
+def update_status(
+    signal_id: int,
+    request: DecisionSignalStatusUpdateRequest,
+    http_request: Request = None,
+) -> DecisionSignalItem:
     service = DecisionSignalService()
     try:
+        existing = service.get_signal(signal_id)
+        require_owner_or_superadmin(http_request, existing.get("user_id"))
         return DecisionSignalItem(
             **service.update_status(
                 signal_id,
@@ -568,5 +604,7 @@ def update_status(signal_id: int, request: DecisionSignalStatusUpdateRequest) ->
         raise _internal_error("Update decision signal status failed", exc)
     except ValueError as exc:
         raise _bad_request(exc)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise _internal_error("Update decision signal status failed", exc)

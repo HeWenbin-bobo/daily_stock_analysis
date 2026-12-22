@@ -56,6 +56,7 @@ class BacktestService:
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         limit: int = 200,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         config = get_config()
 
@@ -104,6 +105,7 @@ class BacktestService:
             force=force,
             analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to,
+            user_id=user_id,
         )
 
         processed = 0
@@ -440,6 +442,7 @@ class BacktestService:
         force: bool,
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
+        user_id: Optional[str] = None,
     ) -> List[Any]:
         if limit <= 0:
             return []
@@ -452,6 +455,7 @@ class BacktestService:
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
                 force=force,
+                user_id=user_id,
             )
 
         matched: List[Any] = []
@@ -467,6 +471,7 @@ class BacktestService:
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
                 force=force,
+                user_id=user_id,
             )
             if not batch:
                 break
@@ -671,6 +676,7 @@ class BacktestService:
         analysis_date_to: Optional[date] = None,
         analysis_phase: Optional[str] = None,
         analysis_target: Optional[AnalysisTarget] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         config = get_config()
         engine_version = str(getattr(config, "backtest_engine_version", "v1.2"))
@@ -697,6 +703,7 @@ class BacktestService:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 phase_bucket=phase_bucket,
+                user_id=user_id,
             )
 
         offset = max(page - 1, 0) * limit
@@ -709,6 +716,7 @@ class BacktestService:
             days=None,
             offset=offset,
             limit=limit,
+            user_id=user_id,
             **identity_kwargs,
         )
         items = []
@@ -738,6 +746,7 @@ class BacktestService:
         analysis_date_to: Optional[date] = None,
         analysis_phase: Optional[str] = None,
         analysis_target: Optional[AnalysisTarget] = None,
+        user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         config = get_config()
         engine_version = str(getattr(config, "backtest_engine_version", "v1.2"))
@@ -765,6 +774,7 @@ class BacktestService:
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
+                user_id=user_id,
             )
             if count > self.MAX_DYNAMIC_SUMMARY_ROWS:
                 if phase_bucket is not None:
@@ -781,6 +791,7 @@ class BacktestService:
                     analysis_date_from=analysis_date_from,
                     analysis_date_to=analysis_date_to,
                     limit=self.MAX_DYNAMIC_SUMMARY_ROWS + 1,
+                    user_id=user_id,
                 )
                 if len(rows_with_context) > self.MAX_DYNAMIC_SUMMARY_ROWS:
                     raise ValueError(
@@ -809,6 +820,7 @@ class BacktestService:
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
+                user_id=user_id,
             )
             return self._build_dynamic_summary(
                 rows=rows,
@@ -819,6 +831,24 @@ class BacktestService:
                 max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
             )
 
+        if user_id is not None:
+            # Per-user summaries are not persisted; compute from the user's rows.
+            rows = self.repo.list_results(
+                code=code,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                user_id=user_id,
+            )
+            if not rows:
+                return None
+            return self._build_dynamic_summary(
+                rows=rows,
+                scope=scope,
+                code=lookup_code,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
+            )
         summary = self.repo.get_summary(
             scope=scope,
             code=lookup_code,
@@ -888,6 +918,7 @@ class BacktestService:
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
         phase_bucket: str,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         page_offset = max(page - 1, 0) * limit
         batch_size = max(100, min(500, limit * 4))
@@ -921,6 +952,7 @@ class BacktestService:
                 days=None,
                 offset=sql_offset,
                 limit=batch_limit,
+                user_id=user_id,
             )
             if not batch:
                 break

@@ -271,6 +271,7 @@ class HistoryService:
         limit: int = 20,
         include_ambiguous_numeric_aliases: bool = True,
         market_hint: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Get history analysis list.
@@ -318,7 +319,7 @@ class HistoryService:
                     logger.warning(f"Invalid end_date format: {end_date}")
             
             # Calculate offset
-            offset = (page - 1) * limit
+            offset = min((max(1, int(page)) - 1) * max(1, int(limit)), 2**63 - 1)
             
             # Use new paginated query method
             records, total = self.db.get_analysis_history_paginated(
@@ -327,7 +328,8 @@ class HistoryService:
                 start_date=start_dt,
                 end_date=end_dt,
                 offset=offset,
-                limit=limit
+                limit=limit,
+                user_id=user_id,
             )
             
             # Convert to response format
@@ -514,6 +516,7 @@ class HistoryService:
         language: str = "zh",
         page: int = 1,
         limit: int = 20,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """按北京时间分析生成日期获取每股当日最新分析（issue #1661）。
 
@@ -533,7 +536,7 @@ class HistoryService:
         if query_date is None:
             # issue #2789：无日期 = 全量视图，存储层直接按分析时间倒序切页
             records, total, global_latest_by_raw_code = self.db.get_daily_history_all_snapshot(
-                offset=(page - 1) * limit, limit=limit,
+                offset=min((max(1, int(page)) - 1) * max(1, int(limit)), 2**63 - 1), limit=limit, user_id=user_id,
             )
             page_entries: List[Dict[str, Any]] = [
                 {"record": record, "day_count": 1} for record in records
@@ -541,7 +544,7 @@ class HistoryService:
         else:
             day_start, day_end = self.shanghai_day_bounds_local(query_date)
             records, global_latest_by_raw_code = self.db.get_daily_history_snapshot(
-                day_start=day_start, day_end=day_end,
+                day_start=day_start, day_end=day_end, user_id=user_id,
             )
 
             # 规范化合并：同一 group key 只保留 id 最大的一条，当日份数求和
@@ -568,7 +571,7 @@ class HistoryService:
             )
 
             total = len(ordered)
-            start = (page - 1) * limit
+            start = min((max(1, int(page)) - 1) * max(1, int(limit)), 2**63 - 1)
             page_entries = ordered[start:start + limit]
 
         # is_latest：与当日列表同一次读取快照的全局聚合（OR-COR-afa444c6），
@@ -767,6 +770,7 @@ class HistoryService:
         *,
         code: Optional[str] = None,
         report_type: Optional[str] = None,
+        user_id: Optional[str] = None,
     ):
         """
         Resolve a record_id parameter to an AnalysisHistory object.
@@ -782,22 +786,32 @@ class HistoryService:
         """
         try:
             int_id = int(record_id)
-            record = self.db.get_analysis_history_by_id(int_id)
+            if user_id is None:
+                record = self.db.get_analysis_history_by_id(int_id)
+            else:
+                record = self.db.get_analysis_history_by_id(int_id, user_id=user_id)
             if record:
                 return record
         except (ValueError, TypeError):
             pass
         # Fall back to query_id lookup. Keep the old no-kwargs call for
         # unfiltered paths so existing test doubles and integrations remain compatible.
-        if code is None and report_type is None:
+        if code is None and report_type is None and user_id is None:
             return self.db.get_latest_analysis_by_query_id(record_id)
+        if user_id is None:
+            return self.db.get_latest_analysis_by_query_id(
+                record_id,
+                code=code,
+                report_type=report_type,
+            )
         return self.db.get_latest_analysis_by_query_id(
             record_id,
             code=code,
             report_type=report_type,
+            user_id=user_id,
         )
 
-    def resolve_and_get_detail(self, record_id: str) -> Optional[Dict[str, Any]]:
+    def resolve_and_get_detail(self, record_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         Resolve record_id (int PK or query_id string) and return history detail.
 
@@ -808,7 +822,7 @@ class HistoryService:
             Complete analysis report dict, or None
         """
         try:
-            record = self._resolve_record(record_id)
+            record = self._resolve_record(record_id, user_id=user_id)
             if not record:
                 return None
             return self._record_to_detail_dict(record)
@@ -816,7 +830,7 @@ class HistoryService:
             logger.error(f"resolve_and_get_detail failed for {record_id}: {e}", exc_info=True)
             return None
 
-    def resolve_and_get_news(self, record_id: str, limit: int = 20) -> List[Dict[str, str]]:
+    def resolve_and_get_news(self, record_id: str, limit: int = 20, user_id: Optional[str] = None) -> List[Dict[str, str]]:
         """
         Resolve record_id (int PK or query_id string) and return associated news.
 
@@ -828,7 +842,7 @@ class HistoryService:
             List of news intel dicts
         """
         try:
-            record = self._resolve_record(record_id)
+            record = self._resolve_record(record_id, user_id=user_id)
             if not record:
                 logger.warning(f"resolve_and_get_news: record not found for {record_id}")
                 return []
@@ -837,7 +851,7 @@ class HistoryService:
             logger.error(f"resolve_and_get_news failed for {record_id}: {e}", exc_info=True)
             return []
 
-    def resolve_and_get_diagnostics(self, record_id: str) -> Optional[Dict[str, Any]]:
+    def resolve_and_get_diagnostics(self, record_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         Resolve record_id and return a user-facing run diagnostic summary.
 
@@ -845,7 +859,7 @@ class HistoryService:
         summary instead of failing. Storage and JSON parsing errors are
         propagated so callers can surface backend failures accurately.
         """
-        record = self._resolve_record(record_id)
+        record = self._resolve_record(record_id, user_id=user_id)
         if not record:
             return None
 
@@ -869,6 +883,7 @@ class HistoryService:
         *,
         code: Optional[str] = None,
         report_type: Optional[str] = None,
+        user_id: Optional[str] = None,
     ):
         """
         Resolve record_id and return a sanitized run-flow snapshot.
@@ -876,7 +891,7 @@ class HistoryService:
         Uses the same strict JSON parsing behavior as diagnostics so malformed
         persisted payloads surface as backend errors instead of partial graphs.
         """
-        record = self._resolve_record(record_id, code=code, report_type=report_type)
+        record = self._resolve_record(record_id, code=code, report_type=report_type, user_id=user_id)
         if not record:
             return None
 
@@ -908,7 +923,7 @@ class HistoryService:
                 raise ValueError(f"invalid {field_name} JSON") from exc
         return value
 
-    def get_history_detail_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
+    def get_history_detail_by_id(self, record_id: int, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         Get history report detail.
 
@@ -922,7 +937,10 @@ class HistoryService:
             Complete analysis report dictionary, or None if not exists
         """
         try:
-            record = self.db.get_analysis_history_by_id(record_id)
+            if user_id is None:
+                record = self.db.get_analysis_history_by_id(record_id)
+            else:
+                record = self.db.get_analysis_history_by_id(record_id, user_id=user_id)
             if not record:
                 return None
             return self._record_to_detail_dict(record)
@@ -1125,7 +1143,7 @@ class HistoryService:
             guardrail_reason=extract_decision_guardrail_reason(raw),
         )
 
-    def delete_history_records(self, record_ids: List[int]) -> int:
+    def delete_history_records(self, record_ids: List[int], user_id: Optional[str] = None) -> int:
         """
         Delete specified analysis history records.
 
@@ -1139,7 +1157,7 @@ class HistoryService:
             Exception: Re-raises any storage-layer exception so the API caller
                        receives a proper 500 error instead of a silent success.
         """
-        return self.db.delete_analysis_history_records(record_ids)
+        return self.db.delete_analysis_history_records(record_ids, user_id=user_id)
 
     def get_news_intel(self, query_id: str, limit: int = 20) -> List[Dict[str, str]]:
         """
@@ -1276,7 +1294,7 @@ class HistoryService:
         else:
             return "极度悲观"
 
-    def get_markdown_report(self, record_id: str) -> Optional[str]:
+    def get_markdown_report(self, record_id: str, user_id: Optional[str] = None) -> Optional[str]:
         """
         Generate a Markdown report for a single analysis history record.
 
@@ -1292,7 +1310,7 @@ class HistoryService:
         Raises:
             MarkdownReportGenerationError: If report generation fails due to internal errors
         """
-        record = self._resolve_record(record_id)
+        record = self._resolve_record(record_id, user_id=user_id)
         if not record:
             logger.warning(f"get_markdown_report: record not found for {record_id}")
             return None

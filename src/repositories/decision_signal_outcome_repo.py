@@ -48,10 +48,13 @@ class DecisionSignalOutcomeRepository:
         max_created_at: Optional[datetime] = None,
         offset: int = 0,
         limit: int = 100,
+        user_id: Optional[str] = None,
     ) -> List[DecisionSignalRecord]:
         safe_limit = max(1, min(int(limit), 500))
         safe_offset = max(0, int(offset))
         conditions = []
+        if user_id is not None:
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         if signal_id is not None:
             conditions.append(DecisionSignalRecord.id == signal_id)
         if stock_codes:
@@ -178,6 +181,7 @@ class DecisionSignalOutcomeRepository:
         outcome: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[DecisionSignalOutcomeRecord], int]:
         safe_page = max(1, int(page))
         safe_page_size = max(1, min(int(page_size), 100))
@@ -192,17 +196,22 @@ class DecisionSignalOutcomeRepository:
             conditions.append(DecisionSignalOutcomeRecord.eval_status == eval_status)
         if outcome:
             conditions.append(DecisionSignalOutcomeRecord.outcome == outcome)
+        if user_id is not None:
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         where_clause = and_(*conditions) if conditions else True
-        offset = (safe_page - 1) * safe_page_size
+        offset = min((safe_page - 1) * safe_page_size, 2**63 - 1)
         with self.db.get_session() as session:
+            base = select(DecisionSignalOutcomeRecord).join(
+                DecisionSignalRecord, DecisionSignalRecord.id == DecisionSignalOutcomeRecord.signal_id
+            )
             total = session.execute(
                 select(func.count(DecisionSignalOutcomeRecord.id))
                 .select_from(DecisionSignalOutcomeRecord)
+                .join(DecisionSignalRecord, DecisionSignalRecord.id == DecisionSignalOutcomeRecord.signal_id)
                 .where(where_clause)
             ).scalar() or 0
             rows = session.execute(
-                select(DecisionSignalOutcomeRecord)
-                .where(where_clause)
+                base.where(where_clause)
                 .order_by(desc(DecisionSignalOutcomeRecord.updated_at), desc(DecisionSignalOutcomeRecord.id))
                 .offset(offset)
                 .limit(safe_page_size)
@@ -216,8 +225,11 @@ class DecisionSignalOutcomeRepository:
         horizons: Optional[List[str]] = None,
         statuses: Optional[List[str]] = None,
         stock_codes: Optional[List[str]] = None,
+        user_id: Optional[str] = None,
     ) -> List[OutcomeStatsRow]:
         conditions = [DecisionSignalOutcomeRecord.engine_version == engine_version]
+        if user_id is not None:
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         if horizons:
             conditions.append(DecisionSignalOutcomeRecord.horizon.in_(horizons))
         if statuses:

@@ -22,6 +22,63 @@ from src.services.runtime_scheduler import RuntimeSchedulerService
 from src.services.agent_chat_session_service import AgentChatSessionService
 
 
+def _current_principal(request: Request | None):
+    """Return the authenticated principal for this request, or None."""
+    if request is None:
+        return None
+    from src.auth import COOKIE_NAME, get_current_user
+
+    cookies = getattr(request, "cookies", None) or {}
+    token = cookies.get(COOKIE_NAME, "")
+    if not token:
+        return None
+    return get_current_user(token)
+
+
+def read_scope_user_id(request: Request | None) -> str | None:
+    """Owner filter for read endpoints.
+
+    - No authenticated session (local / auth-disabled mode): ``None`` = no filter.
+    - Superadmin: ``None`` = can see every user's data.
+    - Regular user: their own account id (legacy ``''`` bucket stays invisible).
+    """
+    principal = _current_principal(request)
+    if principal is None:
+        return None
+    if principal.role == "superadmin":
+        return None
+    return principal.id
+
+
+def write_owner_user_id(request: Request | None) -> str:
+    """Owner stored on rows created by this request.
+
+    - Authenticated session: the session user id.
+    - No session (local / auth-disabled mode): ``''`` legacy bucket.
+    """
+    principal = _current_principal(request)
+    if principal is None:
+        return ""
+    return principal.id
+
+
+def has_authenticated_session(request: Request | None) -> bool:
+    """True when the request carries a valid authenticated session cookie."""
+    return _current_principal(request) is not None
+
+
+def require_owner_or_superadmin(request: Request | None, owner_id: str | None) -> None:
+    """Raise 403 when a regular user touches a resource owned by someone else."""
+    principal = _current_principal(request)
+    if principal is None or principal.role == "superadmin":
+        return
+    if (owner_id or "") != principal.id:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "forbidden", "message": "无权操作他人数据"},
+        )
+
+
 def require_superadmin(request: Request):
     """Resolve the authenticated principal and allow only the sole superadmin."""
     from src.auth import COOKIE_NAME, get_current_user

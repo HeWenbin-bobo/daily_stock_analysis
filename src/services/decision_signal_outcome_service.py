@@ -480,6 +480,7 @@ class DecisionSignalOutcomeService:
         outcome: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         signal_id_norm = self._optional_positive_int(signal_id, "signal_id")
         horizon_norm = self._normalize_optional_enum(horizon, HORIZONS, "horizon")
@@ -496,6 +497,7 @@ class DecisionSignalOutcomeService:
             outcome=outcome_norm,
             page=safe_page,
             page_size=safe_page_size,
+            user_id=user_id,
         )
         return {
             "items": [self._serialize_outcome(row) for row in rows],
@@ -504,13 +506,14 @@ class DecisionSignalOutcomeService:
             "page_size": safe_page_size,
         }
 
-    def list_signal_outcomes(self, signal_id: int) -> Dict[str, Any]:
-        signal_id_norm = self._require_existing_signal(signal_id).id
+    def list_signal_outcomes(self, signal_id: int, user_id: Optional[str] = None) -> Dict[str, Any]:
+        signal_id_norm = self._require_existing_signal(signal_id, user_id=user_id).id
         return self.list_outcomes(
             signal_id=signal_id_norm,
             engine_version=DECISION_SIGNAL_OUTCOME_ENGINE_VERSION,
             page=1,
             page_size=100,
+            user_id=user_id,
         )
 
     def get_stats(
@@ -519,6 +522,7 @@ class DecisionSignalOutcomeService:
         horizons: Optional[List[str]] = None,
         engine_version: Optional[str] = None,
         statuses: Optional[List[str]] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         engine_version_norm = str(engine_version or DECISION_SIGNAL_OUTCOME_ENGINE_VERSION).strip()
         horizons_norm = self._normalize_horizons(horizons)
@@ -531,6 +535,7 @@ class DecisionSignalOutcomeService:
             engine_version=engine_version_norm,
             horizons=horizons_norm,
             statuses=statuses_norm,
+            user_id=user_id,
         )
         rows = [stats_row.outcome for stats_row in stats_rows]
         dimensions = (
@@ -698,8 +703,8 @@ class DecisionSignalOutcomeService:
             return text
         return REVIEW_OTHER_REASON_LABEL
 
-    def get_feedback(self, signal_id: int) -> Dict[str, Any]:
-        signal = self._require_existing_signal(signal_id)
+    def get_feedback(self, signal_id: int, user_id: Optional[str] = None) -> Dict[str, Any]:
+        signal = self._require_existing_signal(signal_id, user_id=user_id)
         row = self.repo.get_feedback(signal_id=signal.id)
         if row is None:
             return {
@@ -721,8 +726,9 @@ class DecisionSignalOutcomeService:
         reason_code: Optional[str] = None,
         note: Optional[str] = None,
         source: str = "api",
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        signal = self._require_existing_signal(signal_id)
+        signal = self._require_existing_signal(signal_id, user_id=user_id)
         fields = {
             "signal_id": signal.id,
             "feedback_value": self._normalize_enum(feedback_value, FEEDBACK_VALUES, "feedback_value"),
@@ -970,10 +976,12 @@ class DecisionSignalOutcomeService:
             return [horizon]
         return list(SUPPORTED_OUTCOME_HORIZONS.keys())
 
-    def _require_existing_signal(self, signal_id: int) -> DecisionSignalRecord:
+    def _require_existing_signal(
+        self, signal_id: int, user_id: Optional[str] = None
+    ) -> DecisionSignalRecord:
         signal_id_norm = self._optional_positive_int(signal_id, "signal_id")
         row = self.signal_repo.get(signal_id_norm)
-        if row is None:
+        if row is None or (user_id is not None and (row.user_id or "") != user_id):
             raise DecisionSignalNotFoundError(f"Decision signal not found: {signal_id_norm}")
         return row
 

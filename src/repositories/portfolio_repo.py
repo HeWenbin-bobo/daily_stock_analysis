@@ -30,6 +30,16 @@ from src.storage import (
 logger = logging.getLogger(__name__)
 
 
+_SQLITE_INT_MAX = 2**63 - 1
+
+
+def _safe_offset(page: int, page_size: int) -> int:
+    """Clamp the computed offset so SQLite never sees an out-of-range int."""
+    safe_page = max(1, int(page))
+    safe_size = max(1, int(page_size))
+    return min((safe_page - 1) * safe_size, _SQLITE_INT_MAX)
+
+
 class DuplicateTradeUidError(Exception):
     """Raised when trade_uid conflicts with existing record in one account."""
 
@@ -126,11 +136,17 @@ class PortfolioRepository:
                 include_inactive=include_inactive,
             )
 
-    def list_accounts(self, include_inactive: bool = False) -> List[PortfolioAccount]:
+    def list_accounts(
+        self,
+        include_inactive: bool = False,
+        owner_id: Optional[str] = None,
+    ) -> List[PortfolioAccount]:
         with self.db.get_session() as session:
             query = select(PortfolioAccount)
             if not include_inactive:
                 query = query.where(PortfolioAccount.is_active.is_(True))
+            if owner_id is not None:
+                query = query.where(PortfolioAccount.owner_id == owner_id)
             rows = session.execute(query.order_by(PortfolioAccount.id.asc())).scalars().all()
             return list(rows)
 
@@ -492,6 +508,24 @@ class PortfolioRepository:
         session.refresh(row)
         return row
 
+    def get_trade(self, trade_id: int) -> Optional[PortfolioTrade]:
+        with self.db.get_session() as session:
+            return session.execute(
+                select(PortfolioTrade).where(PortfolioTrade.id == trade_id).limit(1)
+            ).scalar_one_or_none()
+
+    def get_cash_ledger_entry(self, entry_id: int) -> Optional[PortfolioCashLedger]:
+        with self.db.get_session() as session:
+            return session.execute(
+                select(PortfolioCashLedger).where(PortfolioCashLedger.id == entry_id).limit(1)
+            ).scalar_one_or_none()
+
+    def get_corporate_action(self, action_id: int) -> Optional[PortfolioCorporateAction]:
+        with self.db.get_session() as session:
+            return session.execute(
+                select(PortfolioCorporateAction).where(PortfolioCorporateAction.id == action_id).limit(1)
+            ).scalar_one_or_none()
+
     def delete_trade_in_session(self, *, session: Any, trade_id: int) -> bool:
         row = session.execute(
             select(PortfolioTrade).where(PortfolioTrade.id == trade_id).limit(1)
@@ -652,9 +686,12 @@ class PortfolioRepository:
         side: Optional[str],
         page: int,
         page_size: int,
+        owner_id: Optional[str] = None,
     ) -> Tuple[List[PortfolioTrade], int]:
         with self.db.get_session() as session:
             conditions = []
+            if owner_id is not None:
+                conditions.append(PortfolioAccount.owner_id == owner_id)
             if account_id is not None:
                 conditions.append(PortfolioTrade.account_id == account_id)
             if date_from is not None:
@@ -684,7 +721,7 @@ class PortfolioRepository:
             rows = session.execute(
                 data_query
                 .order_by(PortfolioTrade.trade_date.desc(), PortfolioTrade.id.desc())
-                .offset((page - 1) * page_size)
+                .offset(_safe_offset(page, page_size))
                 .limit(page_size)
             ).scalars().all()
             return list(rows), total
@@ -698,9 +735,12 @@ class PortfolioRepository:
         direction: Optional[str],
         page: int,
         page_size: int,
+        owner_id: Optional[str] = None,
     ) -> Tuple[List[PortfolioCashLedger], int]:
         with self.db.get_session() as session:
             conditions = []
+            if owner_id is not None:
+                conditions.append(PortfolioAccount.owner_id == owner_id)
             if account_id is not None:
                 conditions.append(PortfolioCashLedger.account_id == account_id)
             if date_from is not None:
@@ -728,7 +768,7 @@ class PortfolioRepository:
             rows = session.execute(
                 data_query
                 .order_by(PortfolioCashLedger.event_date.desc(), PortfolioCashLedger.id.desc())
-                .offset((page - 1) * page_size)
+                .offset(_safe_offset(page, page_size))
                 .limit(page_size)
             ).scalars().all()
             return list(rows), total
@@ -743,9 +783,12 @@ class PortfolioRepository:
         action_type: Optional[str],
         page: int,
         page_size: int,
+        owner_id: Optional[str] = None,
     ) -> Tuple[List[PortfolioCorporateAction], int]:
         with self.db.get_session() as session:
             conditions = []
+            if owner_id is not None:
+                conditions.append(PortfolioAccount.owner_id == owner_id)
             if account_id is not None:
                 conditions.append(PortfolioCorporateAction.account_id == account_id)
             if date_from is not None:
@@ -775,7 +818,7 @@ class PortfolioRepository:
             rows = session.execute(
                 data_query
                 .order_by(PortfolioCorporateAction.effective_date.desc(), PortfolioCorporateAction.id.desc())
-                .offset((page - 1) * page_size)
+                .offset(_safe_offset(page, page_size))
                 .limit(page_size)
             ).scalars().all()
             return list(rows), total
@@ -906,6 +949,7 @@ class PortfolioRepository:
         self,
         *,
         account_id: Optional[int] = None,
+        owner_id: Optional[str] = None,
     ) -> List[Tuple[str, str]]:
         """Return market/symbol identities from cached non-zero positions only."""
         with self.db.get_session() as session:
@@ -919,6 +963,8 @@ class PortfolioRepository:
             )
             if account_id is not None:
                 query = query.where(PortfolioPosition.account_id == account_id)
+            if owner_id is not None:
+                query = query.where(PortfolioAccount.owner_id == owner_id)
             rows = session.execute(
                 query.order_by(
                     PortfolioPosition.market.asc(),

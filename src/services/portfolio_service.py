@@ -188,8 +188,10 @@ class PortfolioService:
             previous_ledger_scopes=previous_scopes,
         )
 
-    def list_accounts(self, include_inactive: bool = False) -> List[Dict[str, Any]]:
-        rows = self.repo.list_accounts(include_inactive=include_inactive)
+    def list_accounts(
+        self, include_inactive: bool = False, owner_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        rows = self.repo.list_accounts(include_inactive=include_inactive, owner_id=owner_id)
         ledger_scope, previous_scopes = self._get_ledger_scope_info()
         return [
             self._account_to_dict(
@@ -561,9 +563,10 @@ class PortfolioService:
         side: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if account_id is not None:
-            self._require_active_account(account_id)
+            self._require_active_account(account_id, owner_id=owner_id)
         page, page_size = self._validate_paging(page=page, page_size=page_size)
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("date_from must be <= date_to")
@@ -588,6 +591,7 @@ class PortfolioService:
             side=side_norm,
             page=page,
             page_size=page_size,
+            owner_id=owner_id,
         )
         return {
             "items": [self._trade_row_to_dict(row) for row in rows],
@@ -605,9 +609,10 @@ class PortfolioService:
         direction: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if account_id is not None:
-            self._require_active_account(account_id)
+            self._require_active_account(account_id, owner_id=owner_id)
         page, page_size = self._validate_paging(page=page, page_size=page_size)
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("date_from must be <= date_to")
@@ -625,6 +630,7 @@ class PortfolioService:
             direction=direction_norm,
             page=page,
             page_size=page_size,
+            owner_id=owner_id,
         )
         return {
             "items": [self._cash_ledger_row_to_dict(row) for row in rows],
@@ -643,9 +649,10 @@ class PortfolioService:
         action_type: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if account_id is not None:
-            self._require_active_account(account_id)
+            self._require_active_account(account_id, owner_id=owner_id)
         page, page_size = self._validate_paging(page=page, page_size=page_size)
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("date_from must be <= date_to")
@@ -670,6 +677,7 @@ class PortfolioService:
             action_type=action_norm,
             page=page,
             page_size=page_size,
+            owner_id=owner_id,
         )
         return {
             "items": [self._corporate_action_row_to_dict(row) for row in rows],
@@ -689,16 +697,17 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
         as_of_date = as_of or date.today()
         method = self._normalize_cost_method(cost_method)
 
         if account_id is not None:
-            account = self._require_active_account(account_id)
+            account = self._require_active_account(account_id, owner_id=owner_id)
             account_rows = [account]
         else:
-            account_rows = self.repo.list_accounts(include_inactive=False)
+            account_rows = self.repo.list_accounts(include_inactive=False, owner_id=owner_id)
 
         accounts_payload: List[Dict[str, Any]] = []
         aggregate_currency = AGGREGATE_CURRENCY
@@ -834,15 +843,16 @@ class PortfolioService:
         *,
         account_id: Optional[int] = None,
         as_of: Optional[date] = None,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Refresh account FX pairs online with stale fallback when fetch fails."""
         as_of_date = as_of or date.today()
         config = get_config()
         refresh_enabled = bool(getattr(config, "portfolio_fx_update_enabled", True))
         if account_id is not None:
-            account_rows = [self._require_active_account(account_id)]
+            account_rows = [self._require_active_account(account_id, owner_id=owner_id)]
         else:
-            account_rows = self.repo.list_accounts(include_inactive=False)
+            account_rows = self.repo.list_accounts(include_inactive=False, owner_id=owner_id)
 
         summary = {
             "as_of": as_of_date.isoformat(),
@@ -2023,19 +2033,21 @@ class PortfolioService:
             return None
         return value
 
-    def _require_active_account(self, account_id: int) -> Any:
+    def _require_active_account(self, account_id: int, owner_id: Optional[str] = None) -> Any:
         account = self.repo.get_account(account_id, include_inactive=False)
-        if account is None:
+        if account is None or (owner_id is not None and (account.owner_id or "") != owner_id):
             raise ValueError(f"Active account not found: {account_id}")
         return account
 
-    def _require_active_account_in_session(self, *, session: Any, account_id: int) -> Any:
+    def _require_active_account_in_session(
+        self, *, session: Any, account_id: int, owner_id: Optional[str] = None
+    ) -> Any:
         account = self.repo.get_account_in_session(
             session=session,
             account_id=account_id,
             include_inactive=False,
         )
-        if account is None:
+        if account is None or (owner_id is not None and (account.owner_id or "") != owner_id):
             raise ValueError(f"Active account not found: {account_id}")
         return account
 

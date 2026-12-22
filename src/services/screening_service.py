@@ -899,9 +899,15 @@ class ScreeningStrategyResponse(BaseModel):
 class ScreeningService:
     """Coordinate stock screening with DSA-owned capabilities."""
 
-    def __init__(self, config: Config, db_manager: Optional[DatabaseManager] = None):
+    def __init__(
+        self,
+        config: Config,
+        db_manager: Optional[DatabaseManager] = None,
+        user_id: Optional[str] = None,
+    ):
         self.config = config
         self.db_manager = db_manager
+        self.user_id = user_id
 
     def status(self) -> Dict[str, Any]:
         engine_status, available, diagnostics = _get_screening_status_snapshot()
@@ -948,6 +954,7 @@ class ScreeningService:
             limit=limit,
             strategy=_env_text(strategy) or None,
             market=_env_text(market) or None,
+            user_id=self.user_id,
         )
         return {
             "enabled": True,
@@ -958,7 +965,7 @@ class ScreeningService:
     def history_detail(self, run_id: str) -> Dict[str, Any]:
         _ensure_screening_enabled(self.config)
         db_manager = self._require_history_database()
-        run = db_manager.get_screening_run(run_id)
+        run = db_manager.get_screening_run(run_id, user_id=self.user_id)
         if run is None:
             raise HTTPException(
                 status_code=404,
@@ -972,7 +979,7 @@ class ScreeningService:
     def source_history(self, *, limit: int = 100) -> Dict[str, Any]:
         _ensure_screening_enabled(self.config)
         db_manager = self._require_history_database()
-        runs = db_manager.list_screening_runs(limit=limit)
+        runs = db_manager.list_screening_runs(limit=limit, user_id=self.user_id)
         return _summarize_screening_source_history(runs)
 
     def _require_history_database(self) -> DatabaseManager:
@@ -1358,7 +1365,7 @@ class ScreeningService:
         if isinstance(snapshot_meta, dict) and snapshot_meta:
             response["snapshot_meta"] = _remove_non_finite_json_values(dict(snapshot_meta))
         if self.db_manager is not None:
-            self.db_manager.save_screening_run(response)
+            self.db_manager.save_screening_run(response, user_id=self.user_id)
         return response
 
 

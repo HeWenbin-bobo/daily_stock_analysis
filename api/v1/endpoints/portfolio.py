@@ -7,9 +7,10 @@ import logging
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 
+from api.deps import read_scope_user_id, require_owner_or_superadmin, write_owner_user_id
 from api.v1.errors import api_error
 from api.v1.schemas.analysis import DuplicateTaskErrorResponse, TaskAccepted
 from api.v1.schemas.common import ErrorResponse
@@ -110,15 +111,19 @@ def _serialize_import_record(item: dict) -> PortfolioImportTradeItem:
     responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Create portfolio account",
 )
-def create_account(request: PortfolioAccountCreateRequest) -> PortfolioAccountItem:
+def create_account(
+    request: PortfolioAccountCreateRequest,
+    http_request: Request = None,
+) -> PortfolioAccountItem:
     service = PortfolioService()
     try:
+        owner_id = write_owner_user_id(http_request)
         row = service.create_account(
             name=request.name,
             broker=request.broker,
             market=request.market,
             base_currency=request.base_currency,
-            owner_id=request.owner_id,
+            owner_id=owner_id or None,
         )
         return PortfolioAccountItem(**row)
     except ValueError as exc:
@@ -135,10 +140,14 @@ def create_account(request: PortfolioAccountCreateRequest) -> PortfolioAccountIt
 )
 def list_accounts(
     include_inactive: bool = Query(False, description="Whether to include inactive accounts"),
+    request: Request = None,
 ) -> PortfolioAccountListResponse:
     service = PortfolioService()
     try:
-        rows = service.list_accounts(include_inactive=include_inactive)
+        rows = service.list_accounts(
+            include_inactive=include_inactive,
+            owner_id=read_scope_user_id(request),
+        )
         return PortfolioAccountListResponse(accounts=[PortfolioAccountItem(**item) for item in rows])
     except Exception as exc:
         raise _internal_error("List accounts failed", exc)
@@ -150,9 +159,16 @@ def list_accounts(
     responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Update portfolio account",
 )
-def update_account(account_id: int, request: PortfolioAccountUpdateRequest) -> PortfolioAccountItem:
+def update_account(
+    account_id: int,
+    request: PortfolioAccountUpdateRequest,
+    http_request: Request = None,
+) -> PortfolioAccountItem:
     service = PortfolioService()
     try:
+        existing = service.repo.get_account(account_id, include_inactive=True)
+        if existing is not None:
+            require_owner_or_superadmin(http_request, existing.owner_id)
         updated = service.update_account(
             account_id,
             name=request.name,
@@ -178,9 +194,12 @@ def update_account(account_id: int, request: PortfolioAccountUpdateRequest) -> P
     responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Deactivate portfolio account",
 )
-def delete_account(account_id: int):
+def delete_account(account_id: int, request: Request = None):
     service = PortfolioService()
     try:
+        existing = service.repo.get_account(account_id, include_inactive=True)
+        if existing is not None:
+            require_owner_or_superadmin(request, existing.owner_id)
         ok = service.deactivate_account(account_id)
         if not ok:
             raise api_error(404, "not_found", f"Account not found: {account_id}")
@@ -197,9 +216,15 @@ def delete_account(account_id: int):
     responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Record trade event",
 )
-def create_trade(request: PortfolioTradeCreateRequest) -> PortfolioEventCreatedResponse:
+def create_trade(
+    request: PortfolioTradeCreateRequest,
+    http_request: Request = None,
+) -> PortfolioEventCreatedResponse:
     service = PortfolioService()
     try:
+        account = service.repo.get_account(request.account_id, include_inactive=True)
+        if account is not None:
+            require_owner_or_superadmin(http_request, account.owner_id)
         data = service.record_trade(
             account_id=request.account_id,
             symbol=request.symbol,
@@ -241,6 +266,7 @@ def list_trades(
     side: Optional[str] = Query(None, description="Optional side filter: buy/sell"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request: Request = None,
 ) -> PortfolioTradeListResponse:
     service = PortfolioService()
     try:
@@ -252,6 +278,7 @@ def list_trades(
             side=side,
             page=page,
             page_size=page_size,
+            owner_id=read_scope_user_id(request),
         )
         return PortfolioTradeListResponse(**data)
     except ValueError as exc:
@@ -266,9 +293,13 @@ def list_trades(
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Delete trade event",
 )
-def delete_trade(trade_id: int) -> PortfolioDeleteResponse:
+def delete_trade(trade_id: int, request: Request = None) -> PortfolioDeleteResponse:
     service = PortfolioService()
     try:
+        trade = service.repo.get_trade(trade_id)
+        if trade is not None:
+            account = service.repo.get_account(trade.account_id, include_inactive=True)
+            require_owner_or_superadmin(request, account.owner_id if account else None)
         ok = service.delete_trade_event(trade_id)
         if not ok:
             raise api_error(404, "not_found", f"Trade not found: {trade_id}")
@@ -287,9 +318,15 @@ def delete_trade(trade_id: int) -> PortfolioDeleteResponse:
     responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Record cash event",
 )
-def create_cash_ledger(request: PortfolioCashLedgerCreateRequest) -> PortfolioEventCreatedResponse:
+def create_cash_ledger(
+    request: PortfolioCashLedgerCreateRequest,
+    http_request: Request = None,
+) -> PortfolioEventCreatedResponse:
     service = PortfolioService()
     try:
+        account = service.repo.get_account(request.account_id, include_inactive=True)
+        if account is not None:
+            require_owner_or_superadmin(http_request, account.owner_id)
         data = service.record_cash_ledger(
             account_id=request.account_id,
             event_date=request.event_date,
@@ -320,6 +357,7 @@ def list_cash_ledger(
     direction: Optional[str] = Query(None, description="Optional direction filter: in/out"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request: Request = None,
 ) -> PortfolioCashLedgerListResponse:
     service = PortfolioService()
     try:
@@ -330,6 +368,7 @@ def list_cash_ledger(
             direction=direction,
             page=page,
             page_size=page_size,
+            owner_id=read_scope_user_id(request),
         )
         return PortfolioCashLedgerListResponse(**data)
     except ValueError as exc:
@@ -344,9 +383,13 @@ def list_cash_ledger(
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Delete cash ledger event",
 )
-def delete_cash_ledger(entry_id: int) -> PortfolioDeleteResponse:
+def delete_cash_ledger(entry_id: int, request: Request = None) -> PortfolioDeleteResponse:
     service = PortfolioService()
     try:
+        entry = service.repo.get_cash_ledger_entry(entry_id)
+        if entry is not None:
+            account = service.repo.get_account(entry.account_id, include_inactive=True)
+            require_owner_or_superadmin(request, account.owner_id if account else None)
         ok = service.delete_cash_ledger_event(entry_id)
         if not ok:
             raise api_error(404, "not_found", f"Cash ledger entry not found: {entry_id}")
@@ -365,9 +408,15 @@ def delete_cash_ledger(entry_id: int) -> PortfolioDeleteResponse:
     responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Record corporate action event",
 )
-def create_corporate_action(request: PortfolioCorporateActionCreateRequest) -> PortfolioEventCreatedResponse:
+def create_corporate_action(
+    request: PortfolioCorporateActionCreateRequest,
+    http_request: Request = None,
+) -> PortfolioEventCreatedResponse:
     service = PortfolioService()
     try:
+        account = service.repo.get_account(request.account_id, include_inactive=True)
+        if account is not None:
+            require_owner_or_superadmin(http_request, account.owner_id)
         data = service.record_corporate_action(
             account_id=request.account_id,
             symbol=request.symbol,
@@ -402,6 +451,7 @@ def list_corporate_actions(
     action_type: Optional[str] = Query(None, description="Optional action type filter"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request: Request = None,
 ) -> PortfolioCorporateActionListResponse:
     service = PortfolioService()
     try:
@@ -413,6 +463,7 @@ def list_corporate_actions(
             action_type=action_type,
             page=page,
             page_size=page_size,
+            owner_id=read_scope_user_id(request),
         )
         return PortfolioCorporateActionListResponse(**data)
     except ValueError as exc:
@@ -427,9 +478,13 @@ def list_corporate_actions(
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Delete corporate action event",
 )
-def delete_corporate_action(action_id: int) -> PortfolioDeleteResponse:
+def delete_corporate_action(action_id: int, request: Request = None) -> PortfolioDeleteResponse:
     service = PortfolioService()
     try:
+        action = service.repo.get_corporate_action(action_id)
+        if action is not None:
+            account = service.repo.get_account(action.account_id, include_inactive=True)
+            require_owner_or_superadmin(request, account.owner_id if account else None)
         ok = service.delete_corporate_action_event(action_id)
         if not ok:
             raise api_error(404, "not_found", f"Corporate action not found: {action_id}")
@@ -456,6 +511,7 @@ def get_snapshot(
         True,
         description="Whether today's snapshot should try realtime quotes before historical close fallback",
     ),
+    request: Request = None,
 ) -> PortfolioSnapshotResponse:
     service = PortfolioService()
     try:
@@ -464,6 +520,7 @@ def get_snapshot(
             as_of=as_of,
             cost_method=cost_method,
             include_realtime=include_realtime,
+            owner_id=read_scope_user_id(request),
         )
         return PortfolioSnapshotResponse(**data)
     except ValueError as exc:
@@ -479,10 +536,17 @@ def get_snapshot(
     responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": DuplicateTaskErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Submit manual analysis for a held portfolio position",
 )
-def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> TaskAccepted | JSONResponse:
+def analyze_position(
+    symbol: str,
+    request: PortfolioPositionAnalysisRequest,
+    http_request: Request = None,
+) -> TaskAccepted | JSONResponse:
     service = PortfolioService()
     try:
-        context = _resolve_position_analysis_context(service, symbol=symbol, account_id=request.account_id)
+        context = _resolve_position_analysis_context(
+            service, symbol=symbol, account_id=request.account_id,
+            owner_id=read_scope_user_id(http_request),
+        )
     except HTTPException:
         raise
     except ValueError as exc:
@@ -528,12 +592,15 @@ def _resolve_position_analysis_context(
     *,
     symbol: str,
     account_id: Optional[int],
+    owner_id: Optional[str] = None,
 ) -> dict:
     target = service._normalize_symbol_for_position(symbol, strict=True)
     if not target:
         raise ValueError("symbol must not be empty")
 
-    snapshot = service.get_portfolio_snapshot(account_id=account_id, cost_method="fifo")
+    snapshot = service.get_portfolio_snapshot(
+        account_id=account_id, cost_method="fifo", owner_id=owner_id
+    )
     matches = []
     for account in snapshot.get("accounts") or []:
         for position in account.get("positions") or []:
@@ -641,9 +708,13 @@ def commit_csv_import(
     broker: str = Form(..., description="Broker id: huatai/citic/cmb"),
     dry_run: bool = Form(False),
     file: UploadFile = File(...),
+    request: Request = None,
 ) -> PortfolioImportCommitResponse:
     importer = PortfolioImportService()
     try:
+        account = PortfolioService().repo.get_account(account_id, include_inactive=True)
+        if account is not None:
+            require_owner_or_superadmin(request, account.owner_id)
         content = _read_upload_capped(file)
         parsed = importer.parse_trade_csv(broker=broker, content=content)
         result = importer.commit_trade_records(
@@ -670,10 +741,13 @@ def commit_csv_import(
 def refresh_fx_rates(
     account_id: Optional[int] = Query(None, description="Optional account id"),
     as_of: Optional[date] = Query(None, description="Rate date, default today"),
+    request: Request = None,
 ) -> PortfolioFxRefreshResponse:
     service = PortfolioService()
     try:
-        data = service.refresh_fx_rates(account_id=account_id, as_of=as_of)
+        data = service.refresh_fx_rates(
+            account_id=account_id, as_of=as_of, owner_id=read_scope_user_id(request)
+        )
         return PortfolioFxRefreshResponse(**data)
     except ValueError as exc:
         raise _bad_request(exc)
@@ -695,6 +769,7 @@ def get_risk_report(
         True,
         description="Whether today's risk snapshot should try realtime quotes before historical close fallback",
     ),
+    request: Request = None,
 ) -> PortfolioRiskResponse:
     service = PortfolioRiskService()
     try:
@@ -703,6 +778,7 @@ def get_risk_report(
             as_of=as_of,
             cost_method=cost_method,
             include_realtime=include_realtime,
+            owner_id=read_scope_user_id(request),
         )
         return PortfolioRiskResponse(**data)
     except ValueError as exc:

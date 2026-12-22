@@ -341,6 +341,7 @@ class ScreeningRun(Base):
     __tablename__ = 'screening_runs'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), nullable=False, default='', index=True)
     run_id = Column(String(64), nullable=False, unique=True, index=True)
     strategy = Column(String(64), nullable=False, index=True)
     market = Column(String(16), nullable=False, index=True)
@@ -370,6 +371,8 @@ class AnalysisHistory(Base):
     __tablename__ = 'analysis_history'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    # Owner user id; '' is the legacy bucket for rows created before multi-user isolation.
+    user_id = Column(String(64), nullable=False, default='', index=True)
 
     # 关联查询链路
     query_id = Column(String(64), index=True)
@@ -827,6 +830,7 @@ class ConversationSessionState(Base):
     __tablename__ = 'conversation_session_states'
 
     session_id = Column(String(100), primary_key=True)
+    user_id = Column(String(64), nullable=False, default='', server_default='')
     selected_skill_ids_json = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.now, nullable=False)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
@@ -898,6 +902,7 @@ class LLMUsage(Base):
     __tablename__ = 'llm_usage'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), nullable=False, default='', index=True)
     # 'analysis' | 'agent' | 'market_review'
     call_type = Column(String(32), nullable=False, index=True)
     model = Column(String(128), nullable=False)
@@ -1044,6 +1049,7 @@ class AlertRuleRecord(Base):
     __tablename__ = 'alert_rules'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), nullable=False, default='', index=True)
     name = Column(String(64), nullable=False)
     target_scope = Column(String(32), nullable=False, default='single_symbol', index=True)
     target = Column(String(64), nullable=False, index=True)
@@ -1072,6 +1078,7 @@ class AlertTriggerRecord(Base):
     __tablename__ = 'alert_triggers'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), nullable=False, default='', index=True)
     rule_id = Column(Integer, index=True)
     target = Column(String(64), nullable=False, index=True)
     observed_value = Column(Float)
@@ -1141,6 +1148,7 @@ class DecisionSignalRecord(Base):
     __tablename__ = 'decision_signals'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), nullable=False, default='', index=True)
     stock_code = Column(String(16), nullable=False, index=True)
     stock_name = Column(String(64))
     market = Column(String(8), nullable=False, index=True)
@@ -1406,6 +1414,21 @@ class SkillOpinionOutcomeRecord(Base):
     )
 
 
+class WatchlistItemRecord(Base):
+    """Per-user watchlist entry (multi-user isolation for the Web watchlist)."""
+
+    __tablename__ = 'watchlist_items'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), nullable=False, default='', index=True)
+    code = Column(String(32), nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint('user_id', 'code', name='uix_watchlist_user_code'),
+    )
+
+
 class _DatabaseManagerMeta(type):
     """Serialize DatabaseManager construction across __new__ and __init__."""
 
@@ -1540,6 +1563,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             # 创建所有表
             Base.metadata.create_all(self._engine)
             self._ensure_llm_usage_telemetry_columns()
+            self._ensure_user_id_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
             self._ensure_portfolio_cash_source_uid()
@@ -2075,6 +2099,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 "state_version": "INTEGER NOT NULL DEFAULT 0",
                 "session_generation": "VARCHAR(36)",
                 "last_accepted_user_message_id": "INTEGER",
+                "user_id": "VARCHAR(64) NOT NULL DEFAULT ''",
             }
             existing = {
                 column["name"] for column in inspect(self._engine).get_columns(
@@ -2908,6 +2933,42 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         continue
                     raise
 
+    def _ensure_user_id_columns(self) -> None:
+        """Add the ``user_id`` owner column to existing SQLite business tables.
+
+        New tables get it from ``Base.metadata.create_all``; older databases
+        receive ``ALTER TABLE ... ADD COLUMN user_id VARCHAR(64) NOT NULL DEFAULT ''``.
+        Existing rows land in the ``''`` legacy bucket.
+        """
+        if not self._is_sqlite_engine:
+            return
+        for model in (
+            AnalysisHistory,
+            LLMUsage,
+            AlertRuleRecord,
+            AlertTriggerRecord,
+            DecisionSignalRecord,
+            ScreeningRun,
+        ):
+            table = model.__tablename__
+            try:
+                existing = {
+                    column["name"] for column in inspect(self._engine).get_columns(table)
+                }
+            except Exception as exc:
+                logger.warning("user_id column check failed for %s; skipped: %s", table, exc)
+                continue
+            if "user_id" in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table} ADD COLUMN user_id VARCHAR(64) NOT NULL DEFAULT ''"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, "user_id"):
+                    logger.warning("failed to add user_id to %s: %s", table, exc)
+
     def _ensure_intelligence_item_scope_values(self) -> None:
         """Backfill nullable intelligence item scopes so SQLite unique keys work."""
         if not self._is_sqlite_engine:
@@ -3394,7 +3455,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             except Exception:
                 return None
 
-    def save_screening_run(self, payload: Dict[str, Any]) -> int:
+    def save_screening_run(self, payload: Dict[str, Any], user_id: Optional[str] = None) -> int:
         """Persist one completed screening response without blocking screening on DB errors."""
         run_id = str(payload.get("run_id") or "").strip()
         if not run_id:
@@ -3404,6 +3465,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         normalized_payload["warnings"] = warnings
 
         values = {
+            "user_id": str(user_id or ""),
             "strategy": str(normalized_payload.get("strategy") or "").strip() or "unknown",
             "market": str(normalized_payload.get("market") or "").strip() or "cn",
             "snapshot_source": str(normalized_payload.get("snapshot_source") or "").strip() or None,
@@ -3447,6 +3509,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         limit: int = 20,
         strategy: Optional[str] = None,
         market: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """List recent screening runs as compact summaries."""
         normalized_limit = max(0, min(int(limit), 100))
@@ -3455,6 +3518,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         with self.get_session() as session:
             statement = select(ScreeningRun)
+            if user_id is not None:
+                statement = statement.where(ScreeningRun.user_id == user_id)
             if strategy:
                 statement = statement.where(ScreeningRun.strategy == str(strategy).strip())
             if market:
@@ -3464,14 +3529,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             ).scalars().all()
             return [self._screening_run_to_dict(row, include_result=False) for row in rows]
 
-    def get_screening_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+    def get_screening_run(self, run_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Load a completed screening run by its stable run id."""
         normalized_run_id = str(run_id or "").strip()
         if not normalized_run_id:
             return None
         with self.get_session() as session:
+            conditions = [ScreeningRun.run_id == normalized_run_id]
+            if user_id is not None:
+                conditions.append(ScreeningRun.user_id == user_id)
             row = session.execute(
-                select(ScreeningRun).where(ScreeningRun.run_id == normalized_run_id)
+                select(ScreeningRun).where(and_(*conditions))
             ).scalar_one_or_none()
             if row is None:
                 return None
@@ -3542,6 +3610,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "run_id": row.run_id,
+            "user_id": getattr(row, "user_id", "") or "",
             "strategy": row.strategy,
             "market": row.market,
             "snapshot_source": row.snapshot_source or "",
@@ -3609,6 +3678,63 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             return list(results)
 
+    # ------------------------------------------------------------------
+    # Per-user watchlist
+    # ------------------------------------------------------------------
+
+    def list_watchlist_codes(self, user_id: str) -> List[str]:
+        """Return one user's watchlist codes in insertion order."""
+        with self.get_session() as session:
+            rows = session.execute(
+                select(WatchlistItemRecord.code)
+                .where(WatchlistItemRecord.user_id == (user_id or ""))
+                .order_by(WatchlistItemRecord.id.asc())
+            ).scalars().all()
+            return [str(code) for code in rows]
+
+    def add_watchlist_code(self, user_id: str, code: str) -> bool:
+        """Add a code to one user's watchlist; returns True when inserted."""
+        uid = user_id or ""
+        normalized = str(code or "").strip()
+        if not normalized:
+            return False
+        return bool(
+            self._run_write_transaction(
+                "add_watchlist_code",
+                lambda session: self._insert_watchlist_code(session, uid, normalized),
+            )
+        )
+
+    @staticmethod
+    def _insert_watchlist_code(session: Session, user_id: str, code: str) -> bool:
+        existing = session.execute(
+            select(WatchlistItemRecord.id).where(
+                WatchlistItemRecord.user_id == user_id,
+                WatchlistItemRecord.code == code,
+            )
+        ).first()
+        if existing is not None:
+            return False
+        session.add(WatchlistItemRecord(user_id=user_id, code=code))
+        session.flush()
+        return True
+
+    def remove_watchlist_code(self, user_id: str, code: str) -> bool:
+        """Remove a code from one user's watchlist; returns True when deleted."""
+        uid = user_id or ""
+        normalized = str(code or "").strip()
+        if not normalized:
+            return False
+        with self.get_session() as session:
+            result = session.execute(
+                delete(WatchlistItemRecord).where(
+                    WatchlistItemRecord.user_id == uid,
+                    WatchlistItemRecord.code == normalized,
+                )
+            )
+            session.commit()
+            return bool(result.rowcount)
+
     def save_analysis_history(
         self,
         result: Any,
@@ -3616,16 +3742,24 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         report_type: str,
         news_content: Optional[str],
         context_snapshot: Optional[Dict[str, Any]] = None,
-        save_snapshot: bool = True
+        save_snapshot: bool = True,
+        user_id: Optional[str] = None,
     ) -> int:
         """
         保存分析结果历史记录。
+
+        Args:
+            user_id: 归属用户；None 时取当前执行上下文的 owner（任务队列/请求绑定），
+                无上下文则落入 '' 遗留桶。
 
         Returns:
             新保存的 AnalysisHistory.id；保存失败返回 0。
         """
         if result is None:
             return 0
+        if user_id is None:
+            from src.core.owner_context import get_current_owner
+            user_id = get_current_owner() or ""
 
         sniper_points = self._extract_sniper_points(result)
         raw_result = self._build_raw_result(result)
@@ -3636,6 +3770,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         try:
             def _write(session: Session) -> int:
                 history = AnalysisHistory(
+                    user_id=user_id,
                     query_id=query_id,
                     code=result.code,
                     name=result.name,
@@ -3754,6 +3889,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         days: int = 30,
         limit: int = 50,
         exclude_query_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> List[AnalysisHistory]:
         """
         Query analysis history records.
@@ -3768,6 +3904,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         with self.get_session() as session:
             conditions = []
 
+            if user_id is not None:
+                conditions.append(AnalysisHistory.user_id == (user_id or ""))
             if query_id:
                 conditions.append(AnalysisHistory.query_id == query_id)
             else:
@@ -3834,7 +3972,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
         offset: int = 0,
-        limit: int = 20
+        limit: int = 20,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[AnalysisHistory], int]:
         """
         分页查询分析历史记录（带总数）
@@ -3854,6 +3993,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         
         with self.get_session() as session:
             conditions = []
+            if user_id is not None:
+                conditions.append(AnalysisHistory.user_id == (user_id or ""))
             
             if code:
                 if isinstance(code, list):
@@ -3890,7 +4031,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             
             return list(results), total
     
-    def get_analysis_history_by_id(self, record_id: int) -> Optional[AnalysisHistory]:
+    def get_analysis_history_by_id(self, record_id: int, user_id: Optional[str] = None) -> Optional[AnalysisHistory]:
         """
         根据数据库主键 ID 查询单条分析历史记录
         
@@ -3904,12 +4045,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             AnalysisHistory 对象，不存在返回 None
         """
         with self.get_session() as session:
+            conditions = [AnalysisHistory.id == record_id]
+            if user_id is not None:
+                conditions.append(AnalysisHistory.user_id == (user_id or ""))
             result = session.execute(
-                select(AnalysisHistory).where(AnalysisHistory.id == record_id)
+                select(AnalysisHistory).where(and_(*conditions))
             ).scalars().first()
             return result
 
-    def delete_analysis_history_records(self, record_ids: List[int]) -> int:
+    def delete_analysis_history_records(
+        self, record_ids: List[int], user_id: Optional[str] = None
+    ) -> int:
         """
         删除指定的分析历史记录。
 
@@ -3928,9 +4074,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return 0
 
         def _write(session: Session) -> int:
+            conditions = [AnalysisHistory.id.in_(ids)]
+            if user_id is not None:
+                conditions.append(AnalysisHistory.user_id == (user_id or ""))
             existing_ids = sorted(
                 session.execute(
-                    select(AnalysisHistory.id).where(AnalysisHistory.id.in_(ids))
+                    select(AnalysisHistory.id).where(and_(*conditions))
                 ).scalars().all()
             )
             if not existing_ids:
@@ -3994,13 +4143,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         )
 
     def get_analysis_history_counts(
-        self, code_groups: Dict[str, List[str]],
+        self, code_groups: Dict[str, List[str]], user_id: Optional[str] = None,
     ) -> Dict[str, int]:
         """Count lifetime reports per displayed code, including its persisted aliases."""
         if not code_groups:
             return {}
 
         grouped = select(AnalysisHistory.code, func.count()).group_by(AnalysisHistory.code)
+        if user_id is not None:
+            grouped = grouped.where(AnalysisHistory.user_id == (user_id or ""))
         counts_by_code: Dict[str, int] = {}
         with self.get_session() as session:
             if all(code_groups.values()):
@@ -4027,6 +4178,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         end_date: Optional[date] = None,
         limit: int = 200,
         include_market_review: bool = False,
+        user_id: Optional[str] = None,
     ) -> List[AnalysisHistory]:
         """
         获取历史记录中的不重复股票列表，每只股票取最新一条记录。
@@ -4050,6 +4202,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     func.max(AnalysisHistory.id).label("max_id"),
                 )
             )
+            if user_id is not None:
+                subq = subq.where(AnalysisHistory.user_id == (user_id or ""))
             if start_date:
                 subq = subq.where(
                     AnalysisHistory.created_at >= datetime.combine(start_date, datetime.min.time())
@@ -4089,10 +4243,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self,
         day_start: datetime,
         day_end: datetime,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[Tuple[AnalysisHistory, int]], Dict[str, int]]:
         """Read daily representatives and latest IDs in one SQLite snapshot."""
         history = AnalysisHistory.__table__
         eligible = or_(history.c.report_type.is_(None), history.c.report_type != "market_review")
+        owner_scope = []
+        if user_id is not None:
+            owner_scope.append(history.c.user_id == (user_id or ""))
         daily = (
             select(
                 history.c.code,
@@ -4104,6 +4262,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 history.c.code != "MARKET",
                 history.c.created_at >= day_start,
                 history.c.created_at < day_end,
+                *owner_scope,
             )
             .group_by(history.c.code)
             .cte("daily_history")
@@ -4113,10 +4272,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         # Keep all raw codes available for service-level alias normalization,
         # including aliases with reports only outside the requested day.
         code_scan = history.alias("history_codes")
-        codes = select(func.min(code_scan.c.code).label("code")).cte("raw_codes", recursive=True)
+        codes = select(func.min(code_scan.c.code).label("code")).where(
+            *[code_scan.c.user_id == (user_id or "")] if user_id is not None else []
+        ).cte("raw_codes", recursive=True)
         next_code = (
             select(func.min(code_scan.c.code))
-            .where(code_scan.c.code > codes.c.code)
+            .where(
+                code_scan.c.code > codes.c.code,
+                *[code_scan.c.user_id == (user_id or "")] if user_id is not None else [],
+            )
             .correlate(codes)
             .scalar_subquery()
         )
@@ -4124,7 +4288,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         latest = (
             select(history.c.id)
-            .where(history.c.code == codes.c.code, eligible)
+            .where(history.c.code == codes.c.code, eligible, *owner_scope)
             .order_by(history.c.id.desc())
             .limit(1)
             .correlate(codes)
@@ -4153,6 +4317,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self,
         offset: int = 0,
         limit: int = 20,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[AnalysisHistory], int, Dict[str, int]]:
         """Read one page plus the latest ID for every raw code in one statement.
 
@@ -4165,6 +4330,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
             history.c.code.not_in(("", "MARKET")),
         )
+        if user_id is not None:
+            eligible = and_(eligible, history.c.user_id == (user_id or ""))
         stats = (
             select(
                 history.c.code, func.max(history.c.id).label("last_id"),
@@ -4207,6 +4374,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         *,
         code: Optional[str] = None,
         report_type: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Optional[AnalysisHistory]:
         """
         根据 query_id 查询最新一条分析历史记录
@@ -4223,6 +4391,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """
         with self.get_session() as session:
             conditions = [AnalysisHistory.query_id == query_id]
+            if user_id is not None:
+                conditions.append(AnalysisHistory.user_id == (user_id or ""))
             if code:
                 conditions.append(AnalysisHistory.code == code)
             if report_type:
@@ -4689,9 +4859,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             ):
                 raise ChatSessionStateConflict()
             if state is None:
+                from src.core.owner_context import get_current_owner
+
                 state = ConversationSessionState(
                     session_id=session_id, selected_skill_ids_json="null",
                     session_generation=str(uuid.uuid4()),
+                    user_id=get_current_owner() or "",
                 )
                 session.add(state)
             elif state.session_generation is None:
@@ -5237,6 +5410,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         limit: int = 50,
         session_prefix: Optional[str] = None,
         extra_session_ids: Optional[List[str]] = None,
+        owner_user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         获取聊天会话列表（从 conversation_messages 聚合）
@@ -5270,6 +5444,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             )
             conditions = []
+            if owner_user_id is not None:
+                owned_ids = select(ConversationSessionState.session_id).where(
+                    ConversationSessionState.user_id == owner_user_id
+                )
+                conditions.append(ConversationMessage.session_id.in_(owned_ids))
             if normalized_prefix:
                 conditions.append(ConversationMessage.session_id.startswith(normalized_prefix))
             if exact_ids:
@@ -5332,6 +5511,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 for msg in messages
             ]
 
+    def get_chat_session_owner(self, session_id: str) -> Optional[str]:
+        """Return the owner user id of a chat session, or None if unknown."""
+        with self.session_scope() as session:
+            row = session.get(ConversationSessionState, session_id)
+            if row is None:
+                return None
+            return str(getattr(row, "user_id", "") or "")
+
     def delete_conversation_session(self, session_id: str) -> int:
         """
         删除指定会话的所有消息
@@ -5376,10 +5563,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         completion_tokens: int,
         total_tokens: int,
         stock_code: Optional[str] = None,
+        user_id: Optional[str] = None,
         **telemetry: Any,
     ) -> None:
         """Append one LLM call record to llm_usage."""
+        if user_id is None:
+            from src.core.owner_context import get_current_owner
+            user_id = get_current_owner() or ""
         row_values: Dict[str, Any] = {
+            "user_id": user_id or "",
             "call_type": call_type,
             "model": model or "unknown",
             "stock_code": stock_code,
@@ -5397,6 +5589,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self,
         from_dt: datetime,
         to_dt: datetime,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return aggregated token usage between from_dt and to_dt.
 
@@ -5412,6 +5605,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 LLMUsage.called_at >= from_dt,
                 LLMUsage.called_at <= to_dt,
             )
+            if user_id is not None:
+                base_filter = and_(base_filter, LLMUsage.user_id == user_id)
 
             # Overall totals
             totals = session.execute(
@@ -5485,6 +5680,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         from_dt: datetime,
         to_dt: datetime,
         limit: int = 50,
+        user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return recent LLM usage audit rows between from_dt and to_dt.
 
@@ -5509,6 +5705,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     and_(
                         LLMUsage.called_at >= from_dt,
                         LLMUsage.called_at <= to_dt,
+                        *([LLMUsage.user_id == user_id] if user_id is not None else []),
                     )
                 )
                 .order_by(desc(LLMUsage.called_at), desc(LLMUsage.id))
@@ -5541,6 +5738,7 @@ def persist_llm_usage(
     model: str,
     call_type: str,
     stock_code: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> None:
     """Fire-and-forget: write one LLM call record to llm_usage. Never raises."""
     try:
@@ -5601,6 +5799,7 @@ def persist_llm_usage(
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             stock_code=stock_code,
+            user_id=user_id,
             **telemetry,
         )
     except Exception as exc:

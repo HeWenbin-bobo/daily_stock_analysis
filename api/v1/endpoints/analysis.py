@@ -27,10 +27,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Union, Dict, Any
 
-from fastapi import APIRouter, HTTPException, Depends, Query, Body
+from fastapi import APIRouter, HTTPException, Depends, Query, Body, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from api.deps import get_config_dep
+from api.deps import get_config_dep, read_scope_user_id, require_owner_or_superadmin, write_owner_user_id
 from api.v1.errors import api_error
 from api.v1.schemas.analysis import (
     AnalyzeRequest,
@@ -346,7 +346,8 @@ def _resolve_analysis_input(raw_value: str):
 )
 def trigger_analysis(
         request: AnalyzeRequest,
-        config: Config = Depends(get_config_dep)
+        config: Config = Depends(get_config_dep),
+        http_request: Request = None,
 ) -> Union[AnalysisResultResponse, JSONResponse]:
     """
     触发股票分析
@@ -446,10 +447,19 @@ def trigger_analysis(
             code, target = rejected_entries[0]
             reason = target.unsupported_reason or f"不支持的目标: {code}"
             raise api_error(400, "validation_error", reason)
-        return _handle_sync_analysis(stock_codes[0], request, analysis_target=unique_targets[0] if unique_targets else None)
+        return _handle_sync_analysis(
+            stock_codes[0], request,
+            analysis_target=unique_targets[0] if unique_targets else None,
+            owner_user_id=write_owner_user_id(http_request),
+        )
 
     # Async mode submits one task per stock.
-    return _handle_async_analysis_batch(stock_codes, request, analysis_targets=unique_targets, rejected_entries=rejected_entries)
+    return _handle_async_analysis_batch(
+        stock_codes, request,
+        analysis_targets=unique_targets,
+        rejected_entries=rejected_entries,
+        owner_user_id=write_owner_user_id(http_request),
+    )
 
 
 def _handle_async_analysis_batch(
@@ -457,6 +467,7 @@ def _handle_async_analysis_batch(
     request: AnalyzeRequest,
     analysis_targets: Optional[list] = None,
     rejected_entries: Optional[list] = None,
+    owner_user_id: Optional[str] = None,
 ) -> JSONResponse:
     """
     Handle asynchronous analysis requests, including batch submission.
@@ -507,6 +518,8 @@ def _handle_async_analysis_batch(
     # 的既有 kwargs 契约不变。
     if analysis_targets is not None and any(t is not None for t in analysis_targets):
         submit_kwargs["analysis_targets"] = analysis_targets
+    if owner_user_id:
+        submit_kwargs["owner_user_id"] = owner_user_id
 
     accepted_tasks, duplicate_errors = task_queue.submit_tasks_batch(**submit_kwargs)
 
@@ -588,6 +601,7 @@ def _handle_sync_analysis(
     stock_code: str,
     request: AnalyzeRequest,
     analysis_target: Optional[Any] = None,
+    owner_user_id: Optional[str] = None,
 ) -> AnalysisResultResponse:
     """
     处理同步分析请求
@@ -600,18 +614,21 @@ def _handle_sync_analysis(
     query_id = uuid.uuid4().hex
     
     try:
+        from src.core.owner_context import owner_scope
+
         service = AnalysisService()
-        result = service.analyze_stock(
-            stock_code=stock_code,
-            report_type=request.report_type,
-            force_refresh=request.force_refresh,
-            query_id=query_id,
-            send_notification=getattr(request, "notify", True),
-            skills=getattr(request, "skills", None),
-            analysis_phase=request.analysis_phase,
-            report_language=getattr(request, "report_language", None),
-            analysis_target=analysis_target,
-        )
+        with owner_scope(owner_user_id or None):
+            result = service.analyze_stock(
+                stock_code=stock_code,
+                report_type=request.report_type,
+                force_refresh=request.force_refresh,
+                query_id=query_id,
+                send_notification=getattr(request, "notify", True),
+                skills=getattr(request, "skills", None),
+                analysis_phase=request.analysis_phase,
+                report_language=getattr(request, "report_language", None),
+                analysis_target=analysis_target,
+            )
 
         if result is None:
             error_message = service.last_error or f"分析股票 {stock_code} 失败"
@@ -669,6 +686,7 @@ def _handle_sync_analysis(
 def trigger_market_review(
     request: Optional[MarketReviewRequest] = Body(None),
     config: Config = Depends(get_config_dep),
+    http_request: Request = None,
 ) -> MarketReviewAccepted:
     """Trigger market review from Web/API without blocking the request."""
     request = request or MarketReviewRequest()
@@ -704,6 +722,7 @@ def trigger_market_review(
             message="大盘复盘任务已提交",
             task_id=task_id,
             region=effective_region,
+            owner_user_id=write_owner_user_id(http_request),
         )
     except Exception:
         _release_market_review_lock(lock_token)
@@ -738,6 +757,7 @@ def get_task_list(
         description="筛选状态：pending, processing, completed, failed, cancel_requested, cancelled（支持逗号分隔多个）"
     ),
     limit: int = Query(20, description="返回数量限制", ge=1, le=100),
+    request: Request = None,
 ) -> TaskListResponse:
     """
     获取分析任务列表
@@ -753,6 +773,9 @@ def get_task_list(
     
     # 获取所有任务
     all_tasks = task_queue.list_all_tasks(limit=limit)
+    owner_scope = read_scope_user_id(request)
+    if owner_scope is not None:
+        all_tasks = [t for t in all_tasks if (t.owner_user_id or "") == owner_scope]
     
     # 状态筛选
     if status:
@@ -807,7 +830,7 @@ def get_task_list(
     summary="任务状态 SSE 流",
     description="通过 Server-Sent Events 实时推送任务状态变化"
 )
-async def task_stream():
+async def task_stream(request: Request = None):
     """
     SSE 任务状态流
     
@@ -830,9 +853,18 @@ async def task_stream():
         # 发送连接成功事件
         yield _format_sse_event("connected", {"message": "Connected to task stream"})
         
+        owner_scope = read_scope_user_id(request)
+
+        def _visible(payload: Dict[str, Any]) -> bool:
+            if owner_scope is None:
+                return True
+            return (payload.get("owner_user_id") or "") == owner_scope
+
         # 发送当前进行中的任务
         pending_tasks = task_queue.list_pending_tasks()
         for task in pending_tasks:
+            if owner_scope is not None and (task.owner_user_id or "") != owner_scope:
+                continue
             yield _format_sse_event("task_created", task.to_dict())
         
         # 订阅任务事件
@@ -843,6 +875,8 @@ async def task_stream():
                 try:
                     # 等待事件，超时发送心跳
                     event = await asyncio.wait_for(event_queue.get(), timeout=30)
+                    if not _visible(event.get("data") or {}):
+                        continue
                     yield _format_sse_event(event["type"], event["data"])
                 except asyncio.TimeoutError:
                     # 心跳
@@ -886,6 +920,7 @@ def _load_history_run_flow_by_query_id(
     code: Optional[str] = None,
     report_type: Optional[str] = None,
     fail_open: bool = False,
+    user_id: Optional[str] = None,
 ) -> Optional[RunFlowSnapshot]:
     try:
         from src.storage import DatabaseManager
@@ -896,6 +931,7 @@ def _load_history_run_flow_by_query_id(
             query_id,
             code=code,
             report_type=report_type,
+            user_id=user_id,
         )
     except Exception as e:
         if fail_open:
@@ -919,7 +955,7 @@ def _load_history_run_flow_by_query_id(
     summary="获取分析任务运行流",
     description="根据 task_id 查询任务数据流/信息流快照；活跃任务缺少诊断时返回骨架流。",
 )
-def get_task_run_flow(task_id: str) -> RunFlowSnapshot:
+def get_task_run_flow(task_id: str, request: Request = None) -> RunFlowSnapshot:
     """
     查询分析任务运行流。
 
@@ -928,7 +964,11 @@ def get_task_run_flow(task_id: str) -> RunFlowSnapshot:
     """
     task_queue = get_task_queue()
     task = task_queue.get_task(task_id)
+    owner_scope = read_scope_user_id(request)
 
+    if task:
+        if owner_scope is not None and (task.owner_user_id or "") != owner_scope:
+            task = None
     if task:
         if task.status == TaskStatusEnum.COMPLETED:
             task_report_type = _history_report_type_for_task_flow(
@@ -942,13 +982,17 @@ def get_task_run_flow(task_id: str) -> RunFlowSnapshot:
                 code=task_stock_code,
                 report_type=task_report_type,
                 fail_open=True,
+                **({"user_id": owner_scope} if owner_scope is not None else {}),
             )
             if history_snapshot is not None:
                 return history_snapshot
         return build_task_run_flow_snapshot(task)
 
     try:
-        history_snapshot = _load_history_run_flow_by_query_id(task_id)
+        history_snapshot = _load_history_run_flow_by_query_id(
+            task_id,
+            **({"user_id": owner_scope} if owner_scope is not None else {}),
+        )
         if history_snapshot is not None:
             return history_snapshot
     except Exception as e:
@@ -1191,7 +1235,7 @@ def _build_task_analysis_result(task: Any) -> AnalysisResultResponse:
     summary="查询分析任务状态",
     description="根据 task_id 查询单个任务的状态"
 )
-def get_analysis_status(task_id: str) -> TaskStatus:
+def get_analysis_status(task_id: str, request: Request = None) -> TaskStatus:
     """
     查询分析任务状态
     
@@ -1209,6 +1253,9 @@ def get_analysis_status(task_id: str) -> TaskStatus:
     # 1. 先从任务队列查询
     task_queue = get_task_queue()
     task = task_queue.get_task(task_id)
+    owner_scope = read_scope_user_id(request)
+    if task and owner_scope is not None and (task.owner_user_id or "") != owner_scope:
+        task = None
     
     if task:
         result: Optional[AnalysisResultResponse] = None
@@ -1257,7 +1304,10 @@ def get_analysis_status(task_id: str) -> TaskStatus:
     try:
         from src.storage import DatabaseManager
         db = DatabaseManager.get_instance()
-        records = db.get_analysis_history(query_id=task_id, limit=1)
+        if owner_scope is None:
+            records = db.get_analysis_history(query_id=task_id, limit=1)
+        else:
+            records = db.get_analysis_history(query_id=task_id, limit=1, user_id=owner_scope)
 
         if records:
             record = records[0]

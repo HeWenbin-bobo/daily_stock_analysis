@@ -20,6 +20,16 @@ from src.storage import (
 )
 
 
+_SQLITE_INT_MAX = 2**63 - 1
+
+
+def _safe_offset(page: int, page_size: int) -> int:
+    """Clamp the computed offset so SQLite never sees an out-of-range int."""
+    safe_page = max(1, int(page))
+    safe_size = max(1, int(page_size))
+    return min((safe_page - 1) * safe_size, _SQLITE_INT_MAX)
+
+
 class AlertRepository:
     """DB access layer for alert rules and read-only alert history."""
 
@@ -70,8 +80,11 @@ class AlertRepository:
         source: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[AlertRuleRecord], int]:
         conditions = []
+        if user_id is not None:
+            conditions.append(AlertRuleRecord.user_id == user_id)
         if enabled is not None:
             conditions.append(AlertRuleRecord.enabled.is_(enabled))
         if alert_type:
@@ -87,7 +100,7 @@ class AlertRepository:
             conditions.append(AlertRuleRecord.source == source)
 
         where_clause = and_(*conditions) if conditions else True
-        offset = (page - 1) * page_size
+        offset = _safe_offset(page, page_size)
         with self.db.get_session() as session:
             total = session.execute(
                 select(func.count(AlertRuleRecord.id)).select_from(AlertRuleRecord).where(where_clause)
@@ -271,8 +284,11 @@ class AlertRepository:
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[AlertTriggerRecord], int]:
         conditions = []
+        if user_id is not None:
+            conditions.append(AlertTriggerRecord.user_id == user_id)
         if rule_id is not None:
             conditions.append(AlertTriggerRecord.rule_id == rule_id)
         if target:
@@ -281,7 +297,7 @@ class AlertRepository:
             conditions.append(AlertTriggerRecord.status == status)
 
         where_clause = and_(*conditions) if conditions else True
-        offset = (page - 1) * page_size
+        offset = _safe_offset(page, page_size)
         with self.db.get_session() as session:
             total = session.execute(
                 select(func.count(AlertTriggerRecord.id)).select_from(AlertTriggerRecord).where(where_clause)
@@ -313,7 +329,7 @@ class AlertRepository:
             conditions.append(AlertNotificationRecord.success.is_(success))
 
         where_clause = and_(*conditions) if conditions else True
-        offset = (page - 1) * page_size
+        offset = _safe_offset(page, page_size)
         with self.db.get_session() as session:
             total = session.execute(
                 select(func.count(AlertNotificationRecord.id))

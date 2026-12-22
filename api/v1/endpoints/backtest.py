@@ -7,9 +7,9 @@ import logging
 from datetime import date
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from api.deps import get_database_manager
+from api.deps import get_database_manager, read_scope_user_id, write_owner_user_id
 from api.v1.schemas.backtest import (
     BacktestRunRequest,
     BacktestRunResponse,
@@ -55,6 +55,7 @@ def _validate_analysis_date_range(
 )
 def run_backtest(
     request: BacktestRunRequest,
+    http_request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> BacktestRunResponse:
     try:
@@ -68,6 +69,7 @@ def run_backtest(
             analysis_date_from=request.analysis_date_from,
             analysis_date_to=request.analysis_date_to,
             limit=request.limit,
+            user_id=read_scope_user_id(http_request),
         )
         return BacktestRunResponse(**stats)
     except ValueError as exc:
@@ -104,6 +106,7 @@ def get_backtest_results(
     analysis_phase: Optional[BacktestAnalysisPhaseQuery] = Query(None, description="分析阶段过滤：premarket/intraday/postmarket/unknown"),
     page: int = Query(1, ge=1, description="页码"),
     limit: int = Query(20, ge=1, le=200, description="每页数量"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> BacktestResultsResponse:
     try:
@@ -117,6 +120,7 @@ def get_backtest_results(
             analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to,
             analysis_phase=analysis_phase,
+            user_id=read_scope_user_id(request),
         )
         items = [BacktestResultItem(**item) for item in data.get("items", [])]
         return BacktestResultsResponse(
@@ -156,6 +160,7 @@ def get_overall_performance(
     analysis_date_from: Optional[date] = Query(None, description="分析日期起始（含）"),
     analysis_date_to: Optional[date] = Query(None, description="分析日期结束（含）"),
     analysis_phase: Optional[BacktestAnalysisPhaseQuery] = Query(None, description="分析阶段过滤：premarket/intraday/postmarket/unknown"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> PerformanceMetrics:
     try:
@@ -163,6 +168,7 @@ def get_overall_performance(
         service = BacktestService(db_manager)
         summary = service.get_summary(
             scope="overall",
+            user_id=read_scope_user_id(request),
             code=None,
             eval_window_days=eval_window_days,
             analysis_date_from=analysis_date_from,
@@ -207,6 +213,7 @@ def get_stock_performance(
     analysis_date_from: Optional[date] = Query(None, description="分析日期起始（含）"),
     analysis_date_to: Optional[date] = Query(None, description="分析日期结束（含）"),
     analysis_phase: Optional[BacktestAnalysisPhaseQuery] = Query(None, description="分析阶段过滤：premarket/intraday/postmarket/unknown"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> PerformanceMetrics:
     try:
@@ -214,6 +221,7 @@ def get_stock_performance(
         service = BacktestService(db_manager)
         summary = service.get_summary(
             scope="stock",
+            user_id=read_scope_user_id(request),
             code=code,
             eval_window_days=eval_window_days,
             analysis_date_from=analysis_date_from,

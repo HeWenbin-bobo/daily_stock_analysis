@@ -14,10 +14,10 @@ class _FakeHistoryService:
         self.result = result
         self.markdown = markdown
 
-    def resolve_and_get_detail(self, record_id):
+    def resolve_and_get_detail(self, record_id, user_id=None):
         return self.result
 
-    def get_markdown_report(self, record_id):
+    def get_markdown_report(self, record_id, user_id=None):
         return self.markdown
 
 

@@ -56,21 +56,22 @@ def extract_screening_candidates(
     *,
     top_n: int = 10,
     db_manager: Optional[DatabaseManager] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extract normalized top N candidates from a specific or latest persisted ``ScreeningRun``."""
     db = db_manager or DatabaseManager.get_instance()
     safe_n = max(1, min(int(top_n), 30))
 
     if run_id is not None:
-        run_data = db.get_screening_run(str(run_id).strip())
+        run_data = db.get_screening_run(str(run_id).strip(), user_id=user_id)
         if run_data is None:
             raise LookupError(f"Screening run not found: {run_id}")
     else:
-        recent = db.list_screening_runs(limit=1)
+        recent = db.list_screening_runs(limit=1, user_id=user_id)
         if not recent:
             return {"run_id": None, "strategy": None, "market": None, "analysis_skills": [], "candidates": []}
         latest_id = str(recent[0].get("run_id") or "").strip()
-        run_data = db.get_screening_run(latest_id) if latest_id else None
+        run_data = db.get_screening_run(latest_id, user_id=user_id) if latest_id else None
         if not run_data:
             return {"run_id": None, "strategy": None, "market": None, "analysis_skills": [], "candidates": []}
 
@@ -123,9 +124,10 @@ def promote_screening_to_watchlist(
     top_n: int = 10,
     config_service: Optional[SystemConfigService] = None,
     db_manager: Optional[DatabaseManager] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Idempotently append top screening candidates into persisted ``STOCK_LIST``."""
-    extracted = extract_screening_candidates(run_id, top_n=top_n, db_manager=db_manager)
+    extracted = extract_screening_candidates(run_id, top_n=top_n, db_manager=db_manager, user_id=user_id)
     svc = config_service or SystemConfigService()
 
     def append_candidates(codes: list[str]) -> tuple[list[str], list[str]]:
@@ -161,12 +163,13 @@ def analyze_screening_candidates(
     report_type: str = "detailed",
     task_queue: Optional[Any] = None,
     db_manager: Optional[DatabaseManager] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Queue asynchronous AI analysis tasks for top N candidates of a persisted screening run."""
     from src.services.task_queue import DuplicateTaskError, get_task_queue
 
     safe_n = max(1, min(int(top_n), 10))
-    extracted = extract_screening_candidates(run_id, top_n=safe_n, db_manager=db_manager)
+    extracted = extract_screening_candidates(run_id, top_n=safe_n, db_manager=db_manager, user_id=user_id)
     resolved_skills = list(extracted.get("analysis_skills") or [])
     effective_skills: List[str] = []
     if resolved_skills:
@@ -195,6 +198,7 @@ def analyze_screening_candidates(
                 selection_source="import",
                 skills=list(effective_skills) if effective_skills else None,
                 analysis_target=target if target.asset_type == ParseStatus.INDEX else None,
+                owner_user_id=user_id,
             )
             submitted.append({
                 "code": code,

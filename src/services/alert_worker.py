@@ -60,6 +60,7 @@ class RuntimeAlertRule:
     cooldown_policy: Optional[Dict[str, Any]] = None
     effective_target: Optional[str] = None
     display_target: Optional[str] = None
+    user_id: str = ""
 
 
 @dataclass
@@ -237,6 +238,7 @@ class AlertWorker:
                             cooldown_policy=cooldown_policy,
                             effective_target=payload.effective_target,
                             display_target=payload.display_target,
+                            user_id=str(getattr(row, "user_id", "") or ""),
                         )
                     )
                     seen_keys.add(payload.key)
@@ -310,6 +312,7 @@ class AlertWorker:
             rule_id = None
 
         fields = {
+            "user_id": runtime_rule.user_id or "",
             "rule_id": rule_id,
             "target": self._effective_target(runtime_rule),
             "observed_value": self._optional_float(result.get("observed_value")),

@@ -158,18 +158,23 @@ class AgentChatSessionService:
         self,
         limit: int,
         user_id: Optional[str],
+        owner_user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         return self.db.get_chat_sessions(
             limit=limit,
             session_prefix=user_id,
             extra_session_ids=[user_id] if user_id else None,
+            owner_user_id=owner_user_id,
         )
 
     def get_session_detail(
         self,
         session_id: str,
         limit: int,
+        owner_user_id: Optional[str] = None,
     ) -> ChatSessionDetail:
+        if not self._owns_session(session_id, owner_user_id):
+            return ChatSessionDetail(messages=[], selected_skill_ids=None)
         snapshot = self.db.read_chat_session_snapshot(session_id)
         registry, lookup = _stock_lookup()
 
@@ -288,5 +293,19 @@ class AgentChatSessionService:
             active_stock_context=turn.active_stock_context, confirm_stock=turn.confirm_stock,
         )
 
-    def delete_session(self, session_id: str) -> int:
+    def delete_session(self, session_id: str, owner_user_id: Optional[str] = None) -> int:
+        if not self._owns_session(session_id, owner_user_id):
+            return 0
         return self.db.delete_conversation_session(session_id)
+
+    def _owns_session(self, session_id: str, owner_user_id: Optional[str]) -> bool:
+        """Check session ownership; None owner means no scoping (local/legacy mode)."""
+        if owner_user_id is None:
+            return True
+        owner = self.db.get_chat_session_owner(session_id)
+        if owner is None:
+            # Legacy session created before ownership existed: visible to nobody
+            # except when the caller's scope allows legacy bucket? Keep strict:
+            # unknown/legacy sessions are hidden from scoped users.
+            return False
+        return owner == owner_user_id

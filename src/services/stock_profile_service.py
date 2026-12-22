@@ -46,16 +46,18 @@ class StockProfileService:
         self.portfolio_repository = portfolio_repository
         self.alert_service = alert_service
 
-    def get_profile(self, requested_code: str, *, history_days: int = 60) -> Dict[str, Any]:
+    def get_profile(
+        self, requested_code: str, *, history_days: int = 60, user_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         canonical_code = self.canonicalize_code(requested_code)
         market = self.market_for_code(canonical_code)
         blocks = {
             "quote": self._quote_block(canonical_code),
             "history": self._history_block(canonical_code, history_days=history_days),
-            "research": self._research_block(canonical_code, market=market),
+            "research": self._research_block(canonical_code, market=market, user_id=user_id),
             "intelligence": self._intelligence_block(canonical_code, market=market),
-            "portfolio": self._portfolio_block(canonical_code, market=market),
-            "monitors": self._monitor_block(canonical_code, market=market),
+            "portfolio": self._portfolio_block(canonical_code, market=market, user_id=user_id),
+            "monitors": self._monitor_block(canonical_code, market=market, user_id=user_id),
         }
         return {
             "requested_code": str(requested_code).strip(),
@@ -112,7 +114,9 @@ class StockProfileService:
             }
         return {"status": "fresh", "period": "daily", "data": rows, "limitations": []}
 
-    def _research_block(self, code: str, *, market: str) -> Dict[str, Any]:
+    def _research_block(
+        self, code: str, *, market: str, user_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         empty_data = {"latest_report": None, "recent_reports": [], "structured_report": None}
         try:
             query_options: Dict[str, Any] = {
@@ -123,6 +127,8 @@ class StockProfileService:
             }
             if market in {"jp", "kr", "tw"}:
                 query_options["include_ambiguous_numeric_aliases"] = False
+            if user_id is not None:
+                query_options["user_id"] = user_id
             result = self._history_service().get_history_list(**query_options)
             reports = list(result.get("items") or [])
         except Exception:
@@ -228,10 +234,17 @@ class StockProfileService:
             "limitations": ["intelligence_alias_query_partial"] if failed_queries else [],
         }
 
-    def _portfolio_block(self, code: str, *, market: str) -> Dict[str, Any]:
+    def _portfolio_block(
+        self, code: str, *, market: str, user_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         try:
             profile_identity = resolve_daily_stock_identity(code, market_hint=market)
-            identities = self._portfolio_repository().list_cached_position_identities()
+            if user_id is None:
+                identities = self._portfolio_repository().list_cached_position_identities()
+            else:
+                identities = self._portfolio_repository().list_cached_position_identities(
+                    owner_id=user_id
+                )
             matches = []
             for position_market, symbol in identities:
                 normalized_market = str(position_market or "").strip().lower()
@@ -270,7 +283,9 @@ class StockProfileService:
             return position_identity.normalized_code == profile_base
         return False
 
-    def _monitor_block(self, code: str, *, market: str) -> Dict[str, Any]:
+    def _monitor_block(
+        self, code: str, *, market: str, user_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         rules_by_id: Dict[Any, Dict[str, Any]] = {}
         successful_queries = 0
         failed_queries = 0
@@ -283,12 +298,15 @@ class StockProfileService:
             scanned = 0
             try:
                 while True:
-                    result = self._alert_service().list_rules(
-                        target_scope="single_symbol",
-                        target=alias,
-                        page=page,
-                        page_size=100,
-                    )
+                    rule_query: Dict[str, Any] = {
+                        "target_scope": "single_symbol",
+                        "target": alias,
+                        "page": page,
+                        "page_size": 100,
+                    }
+                    if user_id is not None:
+                        rule_query["user_id"] = user_id
+                    result = self._alert_service().list_rules(**rule_query)
                     successful_queries += 1
                     rules = list(result.get("items") or [])
                     for rule in rules:

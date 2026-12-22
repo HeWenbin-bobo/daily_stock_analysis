@@ -220,6 +220,7 @@ class DecisionSignalService:
         stock_identities: Optional[List[Tuple[str, str]]] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         safe_page = max(1, int(page))
         safe_page_size = max(1, min(int(page_size), 100))
@@ -258,7 +259,9 @@ class DecisionSignalService:
             if not stock_identity_filters:
                 return {"items": [], "total": 0, "page": safe_page, "page_size": safe_page_size}
         elif holding_only:
-            held_identities = self._cached_holding_identities(account_id=account_id)
+            held_identities = self._cached_holding_identities(
+                account_id=account_id, owner_id=user_id
+            )
             if market_norm:
                 held_identities = {
                     identity for identity in held_identities if identity[0] == market_norm
@@ -291,6 +294,7 @@ class DecisionSignalService:
             expires_to=expires_to_dt,
             page=safe_page,
             page_size=safe_page_size,
+            user_id=user_id,
         )
         if total == 0 and self._should_backfill_history_bound_analysis_signal(
             stock_code=stock_code,
@@ -310,7 +314,7 @@ class DecisionSignalService:
             stock_identities=stock_identity_filters,
             holding_only=holding_only,
         ):
-            self._backfill_analysis_signal_from_history(source_report_id_norm)
+            self._backfill_analysis_signal_from_history(source_report_id_norm, user_id=user_id)
             rows, total = self.repo.list(
                 stock_codes=stock_codes,
                 stock_identities=stock_identity_filters,
@@ -329,6 +333,7 @@ class DecisionSignalService:
                 expires_to=expires_to_dt,
                 page=safe_page,
                 page_size=safe_page_size,
+                user_id=user_id,
             )
         return {
             "items": [self._serialize(row) for row in rows],
@@ -343,6 +348,7 @@ class DecisionSignalService:
         stock_code: str,
         market: Optional[str] = None,
         limit: int = 1,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         market_norm = self._normalize_optional_market(market)
         rows = self.repo.get_latest_active(
@@ -351,6 +357,7 @@ class DecisionSignalService:
             ],
             market=market_norm,
             limit=limit,
+            user_id=user_id,
         )
         return {
             "items": [self._serialize(row) for row in rows],
@@ -449,11 +456,15 @@ class DecisionSignalService:
             )
         )
 
-    def _backfill_analysis_signal_from_history(self, source_report_id: int) -> None:
+    def _backfill_analysis_signal_from_history(
+        self, source_report_id: int, *, user_id: Optional[str] = None
+    ) -> None:
         """Best-effort lazy extraction for reports saved before DecisionSignal existed."""
-
         try:
-            record = self.db.get_analysis_history_by_id(source_report_id)
+            if user_id is None:
+                record = self.db.get_analysis_history_by_id(source_report_id)
+            else:
+                record = self.db.get_analysis_history_by_id(source_report_id, user_id=user_id)
             if record is None or getattr(record, "report_type", None) == "market_review":
                 return
 
@@ -518,6 +529,7 @@ class DecisionSignalService:
             )
             if payload is None:
                 return
+            payload["user_id"] = str(getattr(record, "user_id", "") or "")
             self.create_history_bound_signal_with_outcome(
                 payload,
                 history_created_at=getattr(record, "created_at", None),
@@ -710,6 +722,7 @@ class DecisionSignalService:
             actions=sorted(opposing_actions),
             decision_profile=row.decision_profile,
             exclude_signal_id=row.id,
+            user_id=getattr(row, "user_id", "") or "",
         )
         for newer_row in newer_rows:
             if not self._is_prior_signal(row, newer_row, reference_at=newer_row.created_at):
@@ -819,6 +832,7 @@ class DecisionSignalService:
         created_at = self._parse_datetime(payload.get("_created_at_override"))
 
         fields: Dict[str, Any] = {
+            "user_id": str(payload.get("user_id") or ""),
             "stock_code": stock_code,
             "stock_name": self._optional_public_text(payload.get("stock_name"), "stock_name", max_length=64),
             "market": market,
@@ -950,6 +964,7 @@ class DecisionSignalService:
             actions=sorted(opposing_actions),
             decision_profile=row.decision_profile,
             exclude_signal_id=row.id,
+            user_id=getattr(row, "user_id", "") or "",
         )
         for old_row in old_rows:
             if not self._is_prior_signal(old_row, row, reference_at=reference_at):
@@ -1059,8 +1074,12 @@ class DecisionSignalService:
             return "partial"
         return "minimal"
 
-    def _cached_holding_identities(self, *, account_id: Optional[int]) -> set[Tuple[str, str]]:
-        identities = self.portfolio_repo.list_cached_position_identities(account_id=account_id)
+    def _cached_holding_identities(
+        self, *, account_id: Optional[int], owner_id: Optional[str] = None
+    ) -> set[Tuple[str, str]]:
+        identities = self.portfolio_repo.list_cached_position_identities(
+            account_id=account_id, owner_id=owner_id
+        )
         normalized: set[Tuple[str, str]] = set()
         for market, symbol in identities:
             if not str(symbol or "").strip():
@@ -1309,6 +1328,7 @@ class DecisionSignalService:
     def _serialize(self, row: DecisionSignalRecord) -> Dict[str, Any]:
         return {
             "id": row.id,
+            "user_id": getattr(row, "user_id", "") or "",
             "stock_code": row.stock_code,
             "stock_name": row.stock_name,
             "market": row.market,

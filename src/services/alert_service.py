@@ -110,8 +110,9 @@ class AlertService:
         self.db = db_manager or DatabaseManager.get_instance()
         self.repo = AlertRepository(self.db)
 
-    def create_rule(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def create_rule(self, payload: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
         fields = self._normalize_rule_payload(payload)
+        fields["user_id"] = user_id or ""
         return self._serialize_rule(self.repo.create_rule(fields))
 
     def get_rule(self, rule_id: int) -> Dict[str, Any]:
@@ -155,6 +156,7 @@ class AlertService:
         source: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         rows, total = self.repo.list_rules(
             enabled=enabled,
@@ -164,6 +166,7 @@ class AlertService:
             source=source,
             page=page,
             page_size=page_size,
+            user_id=user_id,
         )
         return {
             "items": [self._serialize_rule(row) for row in rows],
@@ -838,6 +841,7 @@ class AlertService:
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         rows, total = self.repo.list_triggers(
             rule_id=rule_id,
@@ -845,6 +849,7 @@ class AlertService:
             status=status,
             page=page,
             page_size=page_size,
+            user_id=user_id,
         )
         return {
             "items": [self._serialize_trigger(row) for row in rows],
@@ -1187,6 +1192,7 @@ class AlertService:
     def _serialize_rule_base(self, row: AlertRuleRecord) -> Dict[str, Any]:
         return {
             "id": row.id,
+            "user_id": getattr(row, "user_id", "") or "",
             "name": row.name,
             "target_scope": row.target_scope,
             "target": row.target,

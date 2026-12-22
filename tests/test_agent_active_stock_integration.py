@@ -1390,7 +1390,7 @@ def test_chat_schema_failure_does_not_publish_half_initialized_manager_and_can_r
     snapshot = recovered.read_chat_session_snapshot("existing")
     assert recovered._initialized and snapshot["session_generation"]
     assert snapshot["selected_skill_ids"] == ["technical"] and snapshot["session_state_version"] == 0
-    assert len(inspect(recovered._engine).get_columns("conversation_session_states")) == 13
+    assert len(inspect(recovered._engine).get_columns("conversation_session_states")) == 14
     with recovered._engine.connect() as connection:
         assert connection.execute(text(
             "SELECT created_at, updated_at FROM conversation_session_states WHERE session_id='existing'"

@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from api.deps import get_config_dep, get_database_manager, get_system_config_service
+from api.deps import get_config_dep, get_database_manager, get_system_config_service, read_scope_user_id, write_owner_user_id
 from api.v1.errors import api_error
 from src.config import Config
 from src.services.screening.config import Config as ScreeningRuntimeConfig
@@ -126,9 +126,13 @@ class ScreeningScreenTaskStatus(BaseModel):
     result: Optional[Dict[str, Any]] = None
 
 
-def _service(config: Config, db_manager: Any = None) -> ScreeningService:
+def _service(
+    config: Config, db_manager: Any = None, request: Request | None = None
+) -> ScreeningService:
     usable_db = db_manager if callable(getattr(db_manager, "save_screening_run", None)) else None
-    return ScreeningService(config=config, db_manager=usable_db)
+    return ScreeningService(
+        config=config, db_manager=usable_db, user_id=read_scope_user_id(request)
+    )
 
 
 def _screening_task_not_found(task_id: str) -> HTTPException:
@@ -240,6 +244,7 @@ def screening_start_screen_task(
 
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
+    owner_id = write_owner_user_id(http_request)
 
     def run_screen() -> Dict[str, Any]:
         task_queue.update_task_progress(
@@ -251,13 +256,20 @@ def screening_start_screen_task(
         def report_progress(progress: int, message: str) -> None:
             task_queue.update_task_progress(task_id, progress, message)
 
-        result = _service(config, db_manager).screen(
-            strategy=request.strategy,
-            market=request.market,
-            max_results=request.max_results,
-            selection_seed=request.variant_seed,
-            progress_callback=report_progress,
-        )
+        from src.core.owner_context import owner_scope
+
+        with owner_scope(owner_id or None):
+            result = ScreeningService(
+                config=config,
+                db_manager=db_manager if callable(getattr(db_manager, "save_screening_run", None)) else None,
+                user_id=owner_id,
+            ).screen(
+                strategy=request.strategy,
+                market=request.market,
+                max_results=request.max_results,
+                selection_seed=request.variant_seed,
+                progress_callback=report_progress,
+            )
         task_queue.update_task_progress(
             task_id,
             98,
@@ -310,7 +322,7 @@ def screening_screen(
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).screen(
+    return _service(config, db_manager, http_request).screen(
         strategy=request.strategy,
         market=request.market,
         max_results=request.max_results,
@@ -325,8 +337,9 @@ def screening_history(
     market: str = Query("", max_length=16),
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
+    request: Request = None,
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).history(
+    return _service(config, db_manager, request).history(
         limit=limit,
         strategy=strategy,
         market=market,
@@ -338,8 +351,9 @@ def screening_history_detail(
     run_id: str,
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
+    request: Request = None,
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).history_detail(run_id)
+    return _service(config, db_manager, request).history_detail(run_id)
 
 
 @router.get("/source-history")
@@ -347,8 +361,9 @@ def screening_source_history(
     limit: int = Query(100, ge=1, le=100),
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
+    request: Request = None,
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).source_history(limit=limit)
+    return _service(config, db_manager, request).source_history(limit=limit)
 
 
 class ScreeningPromoteRequest(BaseModel):
@@ -367,6 +382,7 @@ def promote_screening_run_to_watchlist(
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
     config_service: SystemConfigService = Depends(get_system_config_service),
+    http_request: Request = None,
 ) -> Dict[str, Any]:
     from src.services.screening_funnel_service import promote_screening_to_watchlist
 
@@ -375,6 +391,7 @@ def promote_screening_run_to_watchlist(
     try:
         return promote_screening_to_watchlist(
             run_id, top_n=req.top_n, db_manager=db_manager, config_service=config_service,
+            user_id=read_scope_user_id(http_request),
         )
     except HTTPException:
         raise
@@ -395,6 +412,7 @@ def analyze_screening_run_top(
     request: Optional[ScreeningAnalyzeTopRequest] = None,
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
+    http_request: Request = None,
 ) -> Dict[str, Any]:
     from src.services.screening_funnel_service import analyze_screening_candidates
 
@@ -406,6 +424,7 @@ def analyze_screening_run_top(
             top_n=req.top_n,
             report_type=req.report_type,
             db_manager=db_manager,
+            user_id=read_scope_user_id(http_request),
         )
     except HTTPException:
         raise

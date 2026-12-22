@@ -7,9 +7,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
-from api.deps import get_database_manager
+from api.deps import get_database_manager, read_scope_user_id
 from api.v1.schemas.usage import UsageDashboardResponse, UsageSummaryResponse
 from src.storage import DatabaseManager
 
@@ -72,11 +72,16 @@ def _build_summary_payload(period: str, from_dt: datetime, to_dt: datetime, data
 )
 def get_usage_summary(
     period: str = Query("month", description="'today' | 'month' | 'all'"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> UsageSummaryResponse:
     normalized_period = _normalize_period(period)
     from_dt, to_dt = _date_range(normalized_period)
-    data = db_manager.get_llm_usage_summary(from_dt, to_dt)
+    owner_scope = read_scope_user_id(request)
+    if owner_scope is None:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt)
+    else:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt, user_id=owner_scope)
     return UsageSummaryResponse(**_build_summary_payload(normalized_period, from_dt, to_dt, data))
 
 
@@ -89,12 +94,18 @@ def get_usage_summary(
 def get_usage_dashboard(
     period: str = Query("month", description="'today' | 'month' | 'all'"),
     limit: int = Query(50, ge=1, le=200, description="Recent call records to include"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> UsageDashboardResponse:
     normalized_period = _normalize_period(period)
     from_dt, to_dt = _date_range(normalized_period)
-    data = db_manager.get_llm_usage_summary(from_dt, to_dt)
-    records = db_manager.get_llm_usage_records(from_dt, to_dt, limit=limit)
+    owner_scope = read_scope_user_id(request)
+    if owner_scope is None:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt)
+        records = db_manager.get_llm_usage_records(from_dt, to_dt, limit=limit)
+    else:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt, user_id=owner_scope)
+        records = db_manager.get_llm_usage_records(from_dt, to_dt, limit=limit, user_id=owner_scope)
     payload = _build_summary_payload(normalized_period, from_dt, to_dt, data)
     payload["recent_calls"] = [_enrich_call_record(row) for row in records]
     return UsageDashboardResponse(**payload)

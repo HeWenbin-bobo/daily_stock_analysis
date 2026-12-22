@@ -139,6 +139,8 @@ class TaskInfo:
     # Internal batch-frozen UTC cutoff strictly scoped to cross-asset cache reuse
     # (never overrides stock analysis execution-time current_time).
     cross_asset_reference_time: Optional[datetime] = None
+    # Owner user id of the submitting session ('' for local/legacy callers).
+    owner_user_id: str = ""
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert task info into an API-friendly dictionary."""
@@ -195,6 +197,7 @@ class TaskInfo:
             analysis_target=self.analysis_target,
             asset_type=self.asset_type,
             cross_asset_reference_time=self.cross_asset_reference_time,
+            owner_user_id=self.owner_user_id,
         )
 
 
@@ -395,6 +398,7 @@ class AnalysisTaskQueue:
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
+        owner_user_id: Optional[str] = None,
     ) -> TaskInfo:
         """
         Submit a single analysis task.
@@ -433,6 +437,7 @@ class AnalysisTaskQueue:
             skills=skills,
             report_language=report_language,
             analysis_targets=([analysis_target] if analysis_target is not None else None),
+            owner_user_id=owner_user_id,
         )
         if duplicates:
             raise duplicates[0]
@@ -453,6 +458,7 @@ class AnalysisTaskQueue:
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
         analysis_targets: Optional[List[Any]] = None,
+        owner_user_id: Optional[str] = None,
     ) -> Tuple[List[TaskInfo], List[DuplicateTaskError]]:
         """
         Submit analysis tasks in batch.
@@ -525,6 +531,7 @@ class AnalysisTaskQueue:
                     analysis_target=analysis_target,
                     asset_type=asset_type_from_analysis_target(analysis_target),
                     cross_asset_reference_time=batch_cross_asset_reference_time,
+                    owner_user_id=owner_user_id or "",
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
@@ -570,6 +577,7 @@ class AnalysisTaskQueue:
         task_id: Optional[str] = None,
         trace_id: Optional[str] = None,
         region: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
     ) -> TaskInfo:
         """
         Submit a generic background callable with task lifecycle tracking.
@@ -587,6 +595,7 @@ class AnalysisTaskQueue:
             message=message,
             report_type=report_type,
             region=region,
+            owner_user_id=owner_user_id or "",
         )
 
         with self._data_lock:
@@ -773,6 +782,35 @@ class AnalysisTaskQueue:
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
+        """Bind the submitting user's owner context, then run the task."""
+        from src.core.owner_context import owner_scope
+
+        with self._data_lock:
+            task = self._tasks.get(task_id)
+            owner_user_id = (task.owner_user_id if task else "") or ""
+        with owner_scope(owner_user_id or None):
+            return self._execute_task_inner(
+                task_id,
+                stock_code,
+                report_type,
+                force_refresh,
+                notify=notify,
+                skills=skills,
+                report_language=report_language,
+                analysis_target=analysis_target,
+            )
+
+    def _execute_task_inner(
+        self,
+        task_id: str,
+        stock_code: str,
+        report_type: str,
+        force_refresh: bool,
+        notify: bool = True,
+        skills: Optional[List[str]] = None,
+        report_language: Optional[str] = None,
+        analysis_target: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         执行分析任务（在线程池中运行）
         
@@ -931,6 +969,8 @@ class AnalysisTaskQueue:
             task.progress = 10
             self._broadcast_event("task_started", task.to_dict())
 
+        from src.core.owner_context import owner_scope
+
         try:
             diag_token = None
             if get_current_diagnostic_context() is None:
@@ -943,7 +983,8 @@ class AnalysisTaskQueue:
                     event_sink=lambda event: self.append_task_flow_event(task_id, event),
                 )
             try:
-                result = run_task()
+                with owner_scope(task.owner_user_id or None):
+                    result = run_task()
             finally:
                 reset_run_diagnostic_context(diag_token)
             if result is None:

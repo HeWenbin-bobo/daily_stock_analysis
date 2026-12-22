@@ -9,11 +9,11 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from api.deps import get_agent_chat_session_service
+from api.deps import get_agent_chat_session_service, read_scope_user_id, write_owner_user_id
 from api.v1.schemas.system_config import AgentBackendStatusResponse
 from src.config import get_config
 from src.services.agent_chat_session_service import AgentChatSessionService
@@ -114,13 +114,16 @@ def _public_chat_state(*, active_stock_context, session_state_version, session_g
     }
 
 
-def _prepare_chat_request(request, config, session_id, session_service):
+def _prepare_chat_request(request, config, session_id, session_service, owner_user_id=None):
     """Prepare once against the session snapshot, then commit exactly one turn."""
-    resolved = session_service.prepare_session_turn(
-        config, session_id, request.message, request.effective_skills,
-        context=_build_agent_chat_context(request, config, None),
-        expected_generation=request.session_generation,
-    )
+    from src.core.owner_context import owner_scope
+
+    with owner_scope(owner_user_id or None):
+        resolved = session_service.prepare_session_turn(
+            config, session_id, request.message, request.effective_skills,
+            context=_build_agent_chat_context(request, config, None),
+            expected_generation=request.session_generation,
+        )
     if resolved.clarification is not None:
         accepted = session_service.commit_user_turn(resolved)
         return None, None, accepted, resolved.clarification
@@ -277,21 +280,26 @@ async def get_strategies():
 @router.post("/chat", response_model=ChatResponse)
 async def agent_chat(
     request: ChatRequest,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """Chat with the AI Agent without progress events."""
     config = get_config()
     backend_id = _select_agent_chat_backend(config)
     session_id = request.session_id or str(uuid.uuid4())
+    owner_user_id = write_owner_user_id(http_request)
     
     try:
         executor, turn, accepted, clarification = await asyncio.to_thread(
-            _prepare_chat_request, request, config, session_id, session_service,
+            _prepare_chat_request, request, config, session_id, session_service, owner_user_id,
         )
         if clarification is not None:
             result = await asyncio.to_thread(_clarification_result, session_service, accepted, clarification, backend_id)
         else:
-            result = await asyncio.to_thread(executor.execute_turn, turn)
+            from src.core.owner_context import owner_scope
+
+            with owner_scope(owner_user_id or None):
+                result = await asyncio.to_thread(executor.execute_turn, turn)
 
         return ChatResponse(
             success=result.success,
@@ -333,6 +341,7 @@ class SessionMessagesResponse(BaseModel):
 async def list_chat_sessions(
     limit: int = Query(50, ge=1, le=200, description="返回会话数量上限"),
     user_id: Optional[str] = None,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """获取聊天会话列表
@@ -345,7 +354,9 @@ async def list_chat_sessions(
             include the platform prefix, e.g. ``telegram_12345``,
             ``feishu_ou_abc``.
     """
-    sessions = session_service.list_sessions(limit, user_id)
+    sessions = session_service.list_sessions(
+        limit, user_id, owner_user_id=read_scope_user_id(http_request)
+    )
     return SessionsResponse(sessions=sessions)
 
 
@@ -353,12 +364,14 @@ async def list_chat_sessions(
 async def get_chat_session_messages(
     session_id: str,
     limit: int = Query(100, ge=1, le=500, description="返回消息数量上限"),
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """获取单个会话的完整消息"""
     detail = session_service.get_session_detail(
         session_id,
         limit,
+        owner_user_id=read_scope_user_id(http_request),
     )
     return SessionMessagesResponse(
         session_id=session_id,
@@ -375,10 +388,11 @@ async def get_chat_session_messages(
 @router.delete("/chat/sessions/{session_id}")
 async def delete_chat_session(
     session_id: str,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """删除指定会话"""
-    count = session_service.delete_session(session_id)
+    count = session_service.delete_session(session_id, owner_user_id=read_scope_user_id(http_request))
     return {"deleted": count}
 
 
@@ -558,6 +572,7 @@ async def agent_research(request: ResearchRequest):
 @router.post("/chat/stream")
 async def agent_chat_stream(
     request: ChatRequest,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """
@@ -579,6 +594,7 @@ async def agent_chat_stream(
     backend_id = _select_agent_chat_backend(config)
 
     session_id = request.session_id or str(uuid.uuid4())
+    owner_user_id = write_owner_user_id(http_request)
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     request_id = request.request_id or str(uuid.uuid4())
@@ -624,7 +640,7 @@ async def agent_chat_stream(
         try:
             try:
                 executor, turn, accepted, clarification = await asyncio.to_thread(
-                    _prepare_chat_request, request, config, session_id, session_service,
+                    _prepare_chat_request, request, config, session_id, session_service, owner_user_id,
                 )
             except asyncio.CancelledError:
                 raise
@@ -659,7 +675,13 @@ async def agent_chat_stream(
                          "backend": backend_id, "request_id": request_id, "error_code": None}
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
                 return
-            fut = loop.run_in_executor(None, run_sync, executor, turn)
+            from src.core.owner_context import owner_scope
+
+            def run_sync_scoped():
+                with owner_scope(owner_user_id or None):
+                    run_sync(executor, turn)
+
+            fut = loop.run_in_executor(None, run_sync_scoped)
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=300.0)

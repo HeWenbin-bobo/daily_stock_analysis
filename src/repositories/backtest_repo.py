@@ -50,12 +50,15 @@ class BacktestRepository:
         eval_window_days: int,
         engine_version: str,
         force: bool,
+        user_id: Optional[str] = None,
     ) -> List[AnalysisHistory]:
         """Return AnalysisHistory rows eligible for backtest."""
         cutoff_dt = datetime.now() - timedelta(days=min_age_days)
 
         with self.db.get_session() as session:
             conditions = [AnalysisHistory.created_at <= cutoff_dt]
+            if user_id is not None:
+                conditions.append(AnalysisHistory.user_id == user_id)
             if code:
                 conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
             conditions.append(
@@ -203,6 +206,7 @@ class BacktestRepository:
         offset: int,
         limit: int,
         code_candidates: Optional[Tuple[str, ...]] = None,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[BacktestResultContextRow], int]:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
@@ -213,6 +217,7 @@ class BacktestRepository:
                 analysis_date_to=analysis_date_to,
                 days=days,
                 code_candidates=code_candidates,
+                user_id=user_id,
             )
 
             where_clause = and_(*conditions) if conditions else True
@@ -253,6 +258,7 @@ class BacktestRepository:
         days: Optional[int],
         offset: int,
         limit: int,
+        user_id: Optional[str] = None,
     ) -> List[BacktestResultContextRow]:
         """Return result rows plus AnalysisHistory.context_snapshot for dynamic filtering."""
         with self.db.get_session() as session:
@@ -263,6 +269,7 @@ class BacktestRepository:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
+                user_id=user_id,
             )
             where_clause = and_(*conditions) if conditions else True
             rows = session.execute(
@@ -294,6 +301,7 @@ class BacktestRepository:
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
         limit: Optional[int] = None,
+        user_id: Optional[str] = None,
     ) -> List[Tuple[BacktestResult, Optional[str]]]:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
@@ -303,6 +311,7 @@ class BacktestRepository:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
+                user_id=user_id,
             )
             where_clause = and_(*conditions) if conditions else True
             query = (
@@ -324,6 +333,7 @@ class BacktestRepository:
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
+        user_id: Optional[str] = None,
     ) -> int:
         """Return the number of matching BacktestResult rows without loading them."""
         with self.db.get_session() as session:
@@ -334,6 +344,7 @@ class BacktestRepository:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
+                user_id=user_id,
             )
             where_clause = and_(*conditions) if conditions else True
             count = session.execute(
@@ -353,6 +364,7 @@ class BacktestRepository:
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
         limit: Optional[int] = None,
+        user_id: Optional[str] = None,
     ) -> List[BacktestResult]:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
@@ -362,6 +374,7 @@ class BacktestRepository:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
+                user_id=user_id,
             )
             where_clause = and_(*conditions) if conditions else True
             query = (
@@ -525,8 +538,11 @@ class BacktestRepository:
         analysis_date_to: Optional[date],
         days: Optional[int],
         code_candidates: Optional[Tuple[str, ...]] = None,
+        user_id: Optional[str] = None,
     ) -> List[object]:
         conditions = []
+        if user_id is not None:
+            conditions.append(AnalysisHistory.user_id == user_id)
         if code_candidates is not None:
             conditions.append(BacktestRepository._strict_result_code_condition(code_candidates))
         elif code:

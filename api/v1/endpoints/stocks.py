@@ -16,7 +16,7 @@ from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, Depends
 
-from api.deps import get_system_config_service
+from api.deps import get_system_config_service, has_authenticated_session, read_scope_user_id, write_owner_user_id
 from api.v1.errors import api_error
 
 from api.v1.schemas.stocks import (
@@ -43,6 +43,7 @@ from src.services.stock_service import StockService
 from src.services.stock_profile_service import InvalidStockProfileCode, StockProfileService
 from src.services.run_diagnostics import sanitize_diagnostic_text
 from src.services.system_config_service import ConfigConflictError, SystemConfigService
+from src.storage import DatabaseManager
 from src.services.watchlist_service import (
     edit_watchlist,
     validate_watchlist_code,
@@ -280,10 +281,18 @@ async def parse_import(request: Request) -> ExtractFromImageResponse:
     description="返回当前 STOCK_LIST 配置中的所有股票代码。",
 )
 def get_watchlist(
+    request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
     try:
-        codes, _ = service.get_watchlist_snapshot()
+        # An authenticated session (superadmin included) reads its own
+        # watchlist_items bucket; only local/auth-disabled mode falls back to
+        # the legacy global STOCK_LIST.
+        owner = write_owner_user_id(request) if request is not None else ""
+        if request is not None and has_authenticated_session(request):
+            codes = DatabaseManager.get_instance().list_watchlist_codes(owner)
+        else:
+            codes, _ = service.get_watchlist_snapshot()
         return WatchlistResponse(stock_codes=codes, message=f"当前自选 {len(codes)} 只股票")
     except ConfigConflictError as exc:
         raise api_error(409, "config_conflict", str(exc)) from exc
@@ -309,11 +318,20 @@ def get_watchlist(
 )
 def add_to_watchlist(
     request: WatchlistRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
     try:
         code = _validate_stock_code(request.stock_code, allow_watchlist_aliases=True)
         requested_key = watchlist_match_key(code)
+        if http_request is not None and read_scope_user_id(http_request) is not None:
+            db = DatabaseManager.get_instance()
+            owner = write_owner_user_id(http_request)
+            existing_codes = db.list_watchlist_codes(owner)
+            if not any(watchlist_match_key(existing) == requested_key for existing in existing_codes):
+                db.add_watchlist_code(owner, code)
+            codes = db.list_watchlist_codes(owner)
+            return WatchlistResponse(stock_codes=codes, message=f"已加入 {code}")
 
         def append_code(codes: list[str]) -> None:
             if not any(watchlist_match_key(existing) == requested_key for existing in codes):
@@ -347,11 +365,21 @@ def add_to_watchlist(
 )
 def remove_from_watchlist(
     request: WatchlistRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
     try:
         code = _validate_stock_code(request.stock_code, allow_watchlist_aliases=True)
         requested_key = watchlist_match_key(code)
+        if http_request is not None and read_scope_user_id(http_request) is not None:
+            db = DatabaseManager.get_instance()
+            owner = write_owner_user_id(http_request)
+            for existing in db.list_watchlist_codes(owner):
+                if watchlist_match_key(existing) == requested_key:
+                    db.remove_watchlist_code(owner, existing)
+                    break
+            codes = db.list_watchlist_codes(owner)
+            return WatchlistResponse(stock_codes=codes, message=f"已移除 {code}")
 
         def remove_code(codes: list[str]) -> None:
             for index, existing in enumerate(codes):
@@ -386,12 +414,17 @@ def remove_from_watchlist(
 def get_stock_profile(
     stock_code: str,
     history_days: int = Query(60, ge=1, le=365, description="日线历史天数"),
+    request: Request = None,
 ) -> StockProfileResponse:
     """Return partial profile data without failing on one optional block."""
     _validate_stock_code(stock_code)
     try:
+        owner = read_scope_user_id(request)
+        profile_kwargs: dict = {"history_days": history_days}
+        if owner is not None:
+            profile_kwargs["user_id"] = owner
         return StockProfileResponse(
-            **StockProfileService().get_profile(stock_code, history_days=history_days)
+            **StockProfileService().get_profile(stock_code, **profile_kwargs)
         )
     except InvalidStockProfileCode:
         raise HTTPException(

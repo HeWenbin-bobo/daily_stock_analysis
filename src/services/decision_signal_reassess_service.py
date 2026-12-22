@@ -7,6 +7,8 @@ import re
 from collections.abc import Mapping
 from typing import Any, Optional
 
+from fastapi import Request
+
 from src.schemas.decision_action import build_action_fields, normalize_decision_action
 from src.schemas.decision_profile import normalize_decision_profile
 from src.schemas.decision_scale import (
@@ -23,6 +25,7 @@ from src.services.decision_profile_policy import (
 )
 from src.services.decision_signal_data_quality import normalize_decision_signal_data_quality
 from src.services.decision_signal_service import DecisionSignalService
+from api.deps import read_scope_user_id
 from src.storage import AnalysisHistory, DatabaseManager
 from src.utils.data_processing import parse_json_field
 from src.utils.sniper_points import find_sniper_points, parse_sniper_value
@@ -66,12 +69,15 @@ class DecisionSignalReassessService:
         source_report_id: int,
         decision_profile: str,
         persist: bool = False,
+        request: Request | None = None,
     ) -> dict[str, Any]:
         decision_profile_norm = normalize_decision_profile(decision_profile)
         if decision_profile_norm is None:
             raise ValueError("decision_profile is required")
 
-        record = self.db.get_analysis_history_by_id(source_report_id)
+        record = self.db.get_analysis_history_by_id(
+            source_report_id, user_id=read_scope_user_id(request)
+        )
         if record is None:
             raise DecisionSignalSourceReportNotFoundError(f"source report not found: {source_report_id}")
 
@@ -176,6 +182,7 @@ def _build_persist_payload(
     if not stock_code or market is None:
         raise DecisionSignalUnsupportedReportSnapshotError("source report has no supported stock identity")
     return {
+        "user_id": str(getattr(record, "user_id", "") or ""),
         "stock_code": stock_code,
         "stock_name": getattr(record, "name", None),
         "market": market,

@@ -13,10 +13,10 @@ import logging
 from datetime import date as date_type
 from typing import Any, Mapping, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Depends, Body
+from fastapi import APIRouter, HTTPException, Query, Depends, Body, Request
 from fastapi.responses import HTMLResponse, Response
 
-from api.deps import get_database_manager
+from api.deps import get_database_manager, read_scope_user_id
 from api.v1.schemas.history import (
     HistoryListResponse,
     HistoryItem,
@@ -125,11 +125,12 @@ def _history_share_image_payload(result: Mapping[str, Any]) -> Optional[Mapping[
 def _history_share_image_input(
     record_id: str,
     db_manager: DatabaseManager,
+    user_id: Optional[str] = None,
 ) -> tuple[Mapping[str, Any], str]:
     """Load the shared persisted input used by PNG and desktop HTML renderers."""
 
     service = HistoryService(db_manager)
-    result = service.resolve_and_get_detail(record_id)
+    result = service.resolve_and_get_detail(record_id, user_id=user_id)
     if result is None:
         raise HTTPException(
             status_code=404,
@@ -140,7 +141,7 @@ def _history_share_image_input(
         )
 
     try:
-        markdown_content = service.get_markdown_report(record_id)
+        markdown_content = service.get_markdown_report(record_id, user_id=user_id)
     except MarkdownReportGenerationError as exc:
         logger.error("Share image report generation failed for %s: %s", record_id, exc.message)
         raise HTTPException(
@@ -282,6 +283,7 @@ def get_history_list(
     end_date: Optional[str] = Query(None, description="结束日期 (YYYY-MM-DD)"),
     page: int = Query(1, ge=1, description="页码（从 1 开始）"),
     limit: int = Query(20, ge=1, le=100, description="每页数量"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> HistoryListResponse:
     """
@@ -315,7 +317,8 @@ def get_history_list(
             start_date=start_date,
             end_date=end_date,
             page=page,
-            limit=limit
+            limit=limit,
+            user_id=read_scope_user_id(request),
         )
         
         # 转换为响应模型
@@ -380,6 +383,7 @@ def get_history_list(
 )
 def delete_history_by_code(
     stock_code: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> DeleteHistoryResponse:
     try:
@@ -390,17 +394,24 @@ def delete_history_by_code(
                 detail={"error": "invalid_request", "message": "stock_code 不能为空"},
             )
 
+        owner_scope = read_scope_user_id(request)
         deleted = 0
         while True:
             records, _ = db_manager.get_analysis_history_paginated(
                 code=candidates,
                 limit=_DELETE_BY_CODE_BATCH_SIZE,
+                **({"user_id": owner_scope} if owner_scope is not None else {}),
             )
             record_ids = [r.id for r in records if r.id is not None]
             if not record_ids:
                 break
 
-            batch_deleted = db_manager.delete_analysis_history_records(record_ids)
+            if owner_scope is None:
+                batch_deleted = db_manager.delete_analysis_history_records(record_ids)
+            else:
+                batch_deleted = db_manager.delete_analysis_history_records(
+                    record_ids, user_id=owner_scope
+                )
             if batch_deleted == 0:
                 raise RuntimeError("history deletion made no progress")
             deleted += batch_deleted
@@ -432,6 +443,7 @@ def delete_history_by_code(
 )
 def delete_history_records(
     request: DeleteHistoryRequest = Body(...),
+    http_request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> DeleteHistoryResponse:
     """
@@ -449,7 +461,11 @@ def delete_history_records(
 
     try:
         service = HistoryService(db_manager)
-        deleted = service.delete_history_records(record_ids)
+        owner_scope = read_scope_user_id(http_request)
+        if owner_scope is None:
+            deleted = service.delete_history_records(record_ids)
+        else:
+            deleted = service.delete_history_records(record_ids, user_id=owner_scope)
         return DeleteHistoryResponse(deleted=deleted)
     except HTTPException:
         raise
@@ -479,6 +495,7 @@ def get_stock_bar(
     start_date: Optional[str] = Query(None, description="开始日期 (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="结束日期 (YYYY-MM-DD)"),
     limit: int = Query(200, ge=1, le=500, description="最大返回数量"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> StockBarResponse:
     try:
@@ -502,10 +519,12 @@ def get_stock_bar(
         # Fetch more than limit to compensate for normalization dedup shrinkage
         # (e.g. 002460 + 002460.SZ both initially counted but merged to one)
         fetch_limit = min(limit * 3, 500)
+        owner_scope = read_scope_user_id(request)
         records = db_manager.get_distinct_stocks_from_history(
             start_date=start,
             end_date=end,
             limit=fetch_limit,
+            user_id=owner_scope,
         )
 
         # Deduplicate by normalized code, keeping the record with highest id
@@ -526,7 +545,7 @@ def get_stock_bar(
         ]
         analysis_counts = db_manager.get_analysis_history_counts({
             code: service._history_code_filter_candidates(code) for code, _ in visible_records
-        })
+        }, user_id=owner_scope)
         items = []
         for display_stock_code, record in visible_records:
             raw_result = parse_json_field(getattr(record, "raw_result", None))
@@ -612,6 +631,7 @@ def get_daily_history(
     language: Optional[str] = Query("zh", description="情绪标签语言 (zh/en/ko)，默认 zh"),
     page: int = Query(1, ge=1, description="页码（从 1 开始）"),
     limit: int = Query(20, ge=1, le=100, description="每页数量"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> DailyHistoryListResponse:
     """按日期获取各股当日最新分析；date 缺省时返回全部历史（issue #1661/#2789）。"""
@@ -622,6 +642,7 @@ def get_daily_history(
             language=language or "zh",
             page=page,
             limit=limit,
+            user_id=read_scope_user_id(request),
         )
         items = [DailyHistoryItem(**item) for item in result.get("items", [])]
         return DailyHistoryListResponse(
@@ -656,6 +677,7 @@ def get_daily_history(
 )
 def get_history_detail(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> AnalysisReport:
     """
@@ -678,7 +700,7 @@ def get_history_detail(
         service = HistoryService(db_manager)
         
         # Try integer ID first, fall back to query_id string lookup
-        result = service.resolve_and_get_detail(record_id)
+        result = service.resolve_and_get_detail(record_id, user_id=read_scope_user_id(request))
         
         if result is None:
             raise HTTPException(
@@ -844,6 +866,7 @@ def get_history_detail(
 )
 def get_history_diagnostics(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> RunDiagnosticSummaryResponse:
     """
@@ -851,7 +874,7 @@ def get_history_diagnostics(
     """
     try:
         service = HistoryService(db_manager)
-        summary = service.resolve_and_get_diagnostics(record_id)
+        summary = service.resolve_and_get_diagnostics(record_id, user_id=read_scope_user_id(request))
         if summary is None:
             raise HTTPException(
                 status_code=404,
@@ -887,6 +910,7 @@ def get_history_diagnostics(
 )
 def get_history_run_flow(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> RunFlowSnapshot:
     """
@@ -894,7 +918,7 @@ def get_history_run_flow(
     """
     try:
         service = HistoryService(db_manager)
-        snapshot = service.resolve_and_get_run_flow(record_id)
+        snapshot = service.resolve_and_get_run_flow(record_id, user_id=read_scope_user_id(request))
         if snapshot is None:
             raise HTTPException(
                 status_code=404,
@@ -930,6 +954,7 @@ def get_history_run_flow(
 def get_history_news(
     record_id: str,
     limit: int = Query(20, ge=1, le=100, description="返回数量限制"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> NewsIntelResponse:
     """
@@ -948,7 +973,7 @@ def get_history_news(
     """
     try:
         service = HistoryService(db_manager)
-        items = service.resolve_and_get_news(record_id=record_id, limit=limit)
+        items = service.resolve_and_get_news(record_id=record_id, limit=limit, user_id=read_scope_user_id(request))
 
         response_items = [
             NewsIntelItem(
@@ -989,9 +1014,10 @@ def get_history_news(
 )
 def get_history_share_image_html(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> HTMLResponse:
-    result, markdown_content = _history_share_image_input(record_id, db_manager)
+    result, markdown_content = _history_share_image_input(record_id, db_manager, user_id=read_scope_user_id(request))
     config = get_config()
     max_chars = getattr(config, "markdown_to_image_max_chars", 15000)
     if len(markdown_content) > max_chars:
@@ -1043,9 +1069,10 @@ def get_history_share_image_html(
 )
 def get_history_share_image(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Response:
-    result, markdown_content = _history_share_image_input(record_id, db_manager)
+    result, markdown_content = _history_share_image_input(record_id, db_manager, user_id=read_scope_user_id(request))
 
     config = get_config()
     image_bytes = markdown_to_image(
@@ -1088,6 +1115,7 @@ def get_history_share_image(
 )
 def get_history_markdown(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> MarkdownReportResponse:
     """
@@ -1109,7 +1137,7 @@ def get_history_markdown(
     service = HistoryService(db_manager)
 
     try:
-        markdown_content = service.get_markdown_report(record_id)
+        markdown_content = service.get_markdown_report(record_id, user_id=read_scope_user_id(request))
     except MarkdownReportGenerationError as e:
         logger.error(f"Markdown report generation failed for {record_id}: {e.message}")
         raise HTTPException(

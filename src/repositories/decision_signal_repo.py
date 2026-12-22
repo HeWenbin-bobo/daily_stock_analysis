@@ -176,6 +176,7 @@ class DecisionSignalRepository:
         expires_to: Optional[datetime] = None,
         page: int = 1,
         page_size: int = 20,
+        user_id: Optional[str] = None,
     ) -> Tuple[List[DecisionSignalRecord], int]:
         self.expire_due_signals()
         created_from = self._normalize_optional_datetime(created_from)
@@ -198,11 +199,12 @@ class DecisionSignalRepository:
             created_to=created_to,
             expires_from=expires_from,
             expires_to=expires_to,
+            user_id=user_id,
         )
         where_clause = and_(*conditions) if conditions else True
         safe_page = max(1, int(page))
         safe_page_size = max(1, min(int(page_size), 100))
-        offset = (safe_page - 1) * safe_page_size
+        offset = min((safe_page - 1) * safe_page_size, 2**63 - 1)
 
         with self.db.get_session() as session:
             total = session.execute(
@@ -225,6 +227,7 @@ class DecisionSignalRepository:
         stock_codes: List[str],
         market: Optional[str] = None,
         limit: int = 1,
+        user_id: Optional[str] = None,
     ) -> List[DecisionSignalRecord]:
         self.expire_due_signals()
         safe_limit = max(1, min(int(limit), 100))
@@ -234,6 +237,8 @@ class DecisionSignalRepository:
         ]
         if market:
             conditions.append(DecisionSignalRecord.market == market)
+        if user_id is not None:
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         with self.db.get_session() as session:
             rows = session.execute(
                 select(DecisionSignalRecord)
@@ -251,11 +256,13 @@ class DecisionSignalRepository:
         actions: List[str],
         decision_profile: Optional[str],
         exclude_signal_id: Optional[int] = None,
+        user_id: Optional[str] = None,
     ) -> List[DecisionSignalRecord]:
         self.expire_due_signals()
         if not actions:
             return []
         conditions = [
+            *([DecisionSignalRecord.user_id == user_id] if user_id is not None else []),
             DecisionSignalRecord.status == "active",
             DecisionSignalRecord.market == market,
             DecisionSignalRecord.stock_code == stock_code,
@@ -354,8 +361,10 @@ class DecisionSignalRepository:
         horizon = fields.get("horizon")
         market_phase = fields.get("market_phase")
         decision_profile = fields.get("decision_profile")
+        user_condition = [DecisionSignalRecord.user_id == (fields.get("user_id") or "")]
         if source_report_id is not None:
             conditions = [
+                *user_condition,
                 DecisionSignalRecord.source_report_id == source_report_id,
                 DecisionSignalRecord.source_type == source_type,
                 DecisionSignalRecord.market == market,
@@ -367,6 +376,7 @@ class DecisionSignalRepository:
             ]
         elif trace_id:
             conditions = [
+                *user_condition,
                 DecisionSignalRecord.trace_id == trace_id,
                 DecisionSignalRecord.source_type == source_type,
                 DecisionSignalRecord.market == market,
@@ -399,6 +409,7 @@ class DecisionSignalRepository:
             return None
 
         conditions = [
+            DecisionSignalRecord.user_id == (fields.get("user_id") or ""),
             DecisionSignalRecord.source_type == fields.get("source_type"),
             DecisionSignalRecord.market == fields.get("market"),
             DecisionSignalRecord.stock_code == fields.get("stock_code"),
@@ -489,8 +500,11 @@ class DecisionSignalRepository:
         created_to: Optional[datetime],
         expires_from: Optional[datetime],
         expires_to: Optional[datetime],
+        user_id: Optional[str] = None,
     ) -> List[Any]:
         conditions: List[Any] = []
+        if user_id is not None:
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         if stock_identities:
             identity_conditions = [
                 and_(

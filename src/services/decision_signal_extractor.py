@@ -234,6 +234,10 @@ def extract_and_persist_from_analysis_result(
         )
         if payload is None:
             return None
+        if not payload.get("user_id"):
+            from src.core.owner_context import get_current_owner
+
+            payload["user_id"] = get_current_owner() or ""
         writer = service or DecisionSignalService()
         return writer.create_signal(payload)
     except Exception as exc:
