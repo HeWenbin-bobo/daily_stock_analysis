@@ -81,3 +81,54 @@ def test_deleting_a_normal_user_revokes_sessions_and_preserves_admin(service):
     assert service.get_principal(token) is None
     assert service.authenticate("alice", "password123") is None
     assert service.authenticate("admin", "old-password").id == admin.id
+
+
+def test_legacy_pbkdf2_hash_is_upgraded_to_argon2_on_login(service, tmp_path):
+    import hashlib, secrets
+
+    admin = service.ensure_superadmin("admin", "old-password")
+    salt = secrets.token_bytes(32)
+    legacy = hashlib.pbkdf2_hmac("sha256", b"old-password", salt, 100_000).hex()
+    with service._connect() as conn:
+        conn.execute(
+            "UPDATE accounts SET salt = ?, password_hash = ? WHERE id = ?",
+            (salt.hex(), legacy, admin.id),
+        )
+    assert service.authenticate("admin", "old-password") is not None
+    with service._connect() as conn:
+        stored = conn.execute("SELECT password_hash FROM accounts WHERE id = ?", (admin.id,)).fetchone()[0]
+    assert stored.startswith("$argon2id$")
+
+
+def test_expired_sessions_are_purged_on_startup(tmp_path):
+    import time
+
+    db_path = tmp_path / "accounts.db"
+    service = AuthService(db_path)
+    admin = service.ensure_superadmin("admin", "old-password")
+    token = service.create_session(admin.id).token
+    with service._connect() as conn:
+        conn.execute("UPDATE sessions SET expires_at = ?", (int(time.time()) - 30 * 86400,))
+    restarted = AuthService(db_path)
+    with restarted._connect() as conn:
+        remaining = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    assert remaining == 0
+    assert restarted.get_principal(token) is None
+
+
+def test_password_policy_requires_eight_characters(service):
+    admin = service.ensure_superadmin("admin", "old-password")
+    with pytest.raises(AuthError, match="至少 8 位"):
+        service.create_user(admin.id, "alice", "short7x")
+    with pytest.raises(AuthError, match="至少 8 位"):
+        service.ensure_superadmin("admin2", "short7x")
+
+
+def test_auth_audit_log_records_and_filters_actions(service):
+    admin = service.ensure_superadmin("admin", "old-password")
+    service.record_audit("login", actor_user_id=admin.id, actor_username="admin", outcome="ok", ip_address="127.0.0.1")
+    service.record_audit("create_user", actor_user_id=admin.id, actor_username="admin", target_username="alice")
+    rows = service.list_audit(action="create_user")
+    assert len(rows) == 1
+    assert rows[0]["target_username"] == "alice"
+    assert len(service.list_audit()) == 2

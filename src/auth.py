@@ -22,6 +22,8 @@ from typing import Optional, Tuple
 
 from dotenv import dotenv_values
 
+from src.core.password_policy import MIN_PASSWORD_LENGTH, validate_password as _policy_validate_password
+
 logger = logging.getLogger(__name__)
 
 COOKIE_NAME = "dsa_session"
@@ -29,7 +31,7 @@ PBKDF2_ITERATIONS = 100_000
 RATE_LIMIT_WINDOW_SEC = 300
 RATE_LIMIT_MAX_FAILURES = 5
 SESSION_MAX_AGE_HOURS_DEFAULT = 24
-MIN_PASSWORD_LEN = 6
+MIN_PASSWORD_LEN = MIN_PASSWORD_LENGTH
 
 # Lazy-loaded state
 _auth_enabled: Optional[bool] = None
@@ -348,11 +350,7 @@ def _get_session_secret() -> Optional[bytes]:
 
 def _validate_password(pwd: str) -> Optional[str]:
     """Return error message if invalid, None if valid."""
-    if not pwd or not pwd.strip():
-        return "密码不能为空"
-    if len(pwd) < MIN_PASSWORD_LEN:
-        return f"密码至少 {MIN_PASSWORD_LEN} 位"
-    return None
+    return _policy_validate_password(pwd)
 
 
 def set_initial_password(password: str) -> Optional[str]:
@@ -434,11 +432,6 @@ def create_session() -> str:
     return create_user_session(admins[0].id)
 
 
-def verify_session(value: str) -> bool:
-    """Validate a revocable, user-bound opaque session token."""
-    return get_current_user(value) is not None
-
-
 def get_client_ip(request) -> str:
     """Get client IP, respecting TRUST_X_FORWARDED_FOR.
 
@@ -497,8 +490,9 @@ def overwrite_password(new_password: str) -> Optional[str]:
     """CLI-only reset for the sole superadmin; web users use admin management."""
     if not is_auth_enabled():
         return "认证功能未启用"
-    if len(new_password or "") < MIN_PASSWORD_LEN:
-        return f"密码至少 {MIN_PASSWORD_LEN} 位"
+    err = _validate_password(new_password)
+    if err:
+        return err
     try:
         admins = [user for user in get_auth_service().list_users() if user.role == "superadmin"]
         if not admins:
@@ -508,7 +502,7 @@ def overwrite_password(new_password: str) -> Optional[str]:
         return None
     except Exception as exc:
         logger.error("Failed to reset superadmin password: %s", type(exc).__name__)
-        return "密码保存失败"
+        return str(exc) if isinstance(exc, ValueError) else "密码保存失败"
 
 
 def reset_password_cli() -> int:

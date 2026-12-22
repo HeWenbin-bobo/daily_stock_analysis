@@ -85,7 +85,7 @@ export const UserManagementCard: React.FC = () => {
       <form onSubmit={create} className="space-y-3 rounded-lg border settings-border p-4">
         <div className="grid gap-3 md:grid-cols-2">
           <Input label="登录账号" value={username} onChange={(e) => setUsername(e.target.value)} required minLength={2} maxLength={64} />
-          <Input label="初始密码" type="password" allowTogglePassword value={password} onChange={(e) => setPassword(e.target.value)} required minLength={6} autoComplete="new-password" />
+          <Input label="初始密码" type="password" allowTogglePassword value={password} onChange={(e) => setPassword(e.target.value)} required minLength={8} autoComplete="new-password" />
         </div>
         <div className="flex flex-wrap items-end gap-3">
           {captcha && <img src={captcha.image} alt="人机校验" className="h-16 w-[190px] rounded-lg border settings-border bg-white" />}
@@ -109,7 +109,7 @@ export const UserManagementCard: React.FC = () => {
                   {user.role === 'user' && <>
                     <Button type="button" size="sm" variant="settings-secondary" disabled={busy} onClick={() => void mutate(() => authApi.setUserActive(user.id, !user.isActive), user.isActive ? '用户已禁用，旧会话已失效' : '用户已启用')}>{user.isActive ? '禁用' : '启用'}</Button>
                     <Button type="button" size="sm" variant="settings-secondary" disabled={busy} onClick={() => {
-                      const next = window.prompt(`为 ${user.username} 设置新密码（至少 6 位）`);
+                      const next = window.prompt(`为 ${user.username} 设置新密码（至少 8 位）`);
                       if (next) void mutate(() => authApi.resetPassword(user.id, next), '密码已重置，旧会话已失效');
                     }}>重置密码</Button>
                     <Button type="button" size="sm" variant="settings-secondary" disabled={busy} onClick={() => setDeleteTarget(user)}>删除</Button>

@@ -13166,7 +13166,7 @@
           "password": {
             "type": "string",
             "maxLength": 256,
-            "minLength": 6,
+            "minLength": 8,
             "title": "Password"
           },
           "captchaId": {
@@ -18557,7 +18557,7 @@
           "password": {
             "type": "string",
             "maxLength": 256,
-            "minLength": 6,
+            "minLength": 8,
             "title": "Password"
           }
         },

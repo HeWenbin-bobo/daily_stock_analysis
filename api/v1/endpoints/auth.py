@@ -37,13 +37,13 @@ class ChangePasswordRequest(BaseModel):
 class CreateUserRequest(BaseModel):
     model_config = {"populate_by_name": True}
     username: str = Field(min_length=2, max_length=64)
-    password: str = Field(min_length=6, max_length=256)
+    password: str = Field(min_length=8, max_length=256)
     captcha_id: str = Field(default="", alias="captchaId")
     captcha_answer: str = Field(default="", alias="captchaAnswer")
 
 
 class PasswordResetRequest(BaseModel):
-    password: str = Field(min_length=6, max_length=256)
+    password: str = Field(min_length=8, max_length=256)
 
 
 class ActiveRequest(BaseModel):
@@ -177,7 +177,19 @@ async def auth_login(request: Request, body: LoginRequest):
     if not auth.check_rate_limit(ip):
         return _error("尝试次数过多，请稍后再试", 429, "rate_limited")
     service = auth.get_auth_service()
+    try:
+        auth.get_captcha_service().verify(body.captcha_id, body.captcha_answer, "login")
+    except CaptchaError as exc:
+        auth.record_login_failure(ip)
+        service.record_audit("login", actor_username=body.username, outcome="failed", detail="invalid_captcha", ip_address=ip)
+        return _error(str(exc), 400, "invalid_captcha")
+    service = auth.get_auth_service()
     has_admin = bool(service.list_users())
+    if not has_admin and auth.has_stored_password():
+        # Legacy single-admin install: migrate the existing credential file
+        # before authenticating so the old password keeps working unchanged.
+        auth.migrate_legacy_admin()
+        has_admin = True
     if not has_admin:
         # One-time bootstrap is not public registration: it creates the sole
         # administrator only when the account database is completely empty.
@@ -187,16 +199,13 @@ async def auth_login(request: Request, body: LoginRequest):
             service.ensure_superadmin(body.username or "admin", body.password)
         except AuthError as exc:
             return _error(str(exc), 400, "invalid_bootstrap")
-    try:
-        auth.get_captcha_service().verify(body.captcha_id, body.captcha_answer, "login")
-    except CaptchaError as exc:
-        auth.record_login_failure(ip)
-        return _error(str(exc), 400, "invalid_captcha")
     principal = auth.authenticate_user(body.username or "admin", body.password)
     if principal is None:
         auth.record_login_failure(ip)
+        service.record_audit("login", actor_username=body.username, outcome="failed", detail="invalid_credentials", ip_address=ip)
         return _error("账号或密码错误", 401, "invalid_credentials")
     auth.clear_rate_limit(ip)
+    service.record_audit("login", actor_user_id=principal.id, actor_username=principal.username, outcome="ok", ip_address=ip)
     token = auth.create_user_session(principal.id)
     response = JSONResponse({"ok": True})
     _set_cookie(response, token, request)
@@ -205,7 +214,13 @@ async def auth_login(request: Request, body: LoginRequest):
 
 @router.post("/logout")
 async def auth_logout(request: Request):
+    principal = _principal(request)
     auth.revoke_user_session(request.cookies.get(auth.COOKIE_NAME, ""))
+    if principal is not None:
+        auth.get_auth_service().record_audit(
+            "logout", actor_user_id=principal.id, actor_username=principal.username,
+            ip_address=auth.get_client_ip(request),
+        )
     response = Response(status_code=204)
     response.delete_cookie(auth.COOKIE_NAME, path="/")
     return response
@@ -220,7 +235,15 @@ async def auth_change_password(request: Request, body: ChangePasswordRequest):
         return _error("两次输入的新密码不一致", 400, "password_mismatch")
     try:
         auth.get_auth_service().change_password(principal.id, body.current_password, body.new_password)
+        auth.get_auth_service().record_audit(
+            "change_password", actor_user_id=principal.id, actor_username=principal.username,
+            outcome="ok", ip_address=auth.get_client_ip(request),
+        )
     except AuthError as exc:
+        auth.get_auth_service().record_audit(
+            "change_password", actor_user_id=principal.id, actor_username=principal.username,
+            outcome="failed", detail=str(exc), ip_address=auth.get_client_ip(request),
+        )
         return _error(str(exc), 400, "invalid_password")
     response = Response(status_code=204)
     response.delete_cookie(auth.COOKIE_NAME, path="/")
@@ -253,6 +276,11 @@ async def create_user(request: Request, body: CreateUserRequest):
         user = auth.get_auth_service().create_user(actor.id, body.username, body.password)
     except AuthError as exc:
         return _error(str(exc), 400, "invalid_user")
+    auth.get_auth_service().record_audit(
+        "create_user", actor_user_id=actor.id, actor_username=actor.username,
+        target_user_id=user.id, target_username=user.username,
+        ip_address=auth.get_client_ip(request),
+    )
     return {"id": user.id, "username": user.username, "role": user.role, "isActive": user.is_active}
 
 
@@ -263,6 +291,10 @@ async def set_user_active(user_id: str, request: Request, body: ActiveRequest):
         auth.get_auth_service().set_user_active(actor.id, user_id, body.active)
     except AuthError as exc:
         return _error(str(exc), 400, "invalid_operation")
+    auth.get_auth_service().record_audit(
+        "set_user_active", actor_user_id=actor.id, actor_username=actor.username,
+        target_user_id=user_id, detail=f"active={bool(body.active)}",
+    )
     return {"ok": True}
 
 
@@ -273,6 +305,10 @@ async def reset_user_password(user_id: str, request: Request, body: PasswordRese
         auth.get_auth_service().reset_password(actor.id, user_id, body.password)
     except AuthError as exc:
         return _error(str(exc), 400, "invalid_operation")
+    auth.get_auth_service().record_audit(
+        "reset_password", actor_user_id=actor.id, actor_username=actor.username,
+        target_user_id=user_id,
+    )
     return {"ok": True}
 
 
@@ -283,6 +319,10 @@ async def delete_user(user_id: str, request: Request):
         auth.get_auth_service().delete_user(actor.id, user_id)
     except AuthError as exc:
         return _error(str(exc), 400, "invalid_operation")
+    auth.get_auth_service().record_audit(
+        "delete_user", actor_user_id=actor.id, actor_username=actor.username,
+        target_user_id=user_id,
+    )
     return Response(status_code=204)
 
 

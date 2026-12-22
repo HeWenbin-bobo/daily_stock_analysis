@@ -35,16 +35,22 @@ class CaptchaService:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self._connect() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS captcha_challenges (
-                    id TEXT PRIMARY KEY,
-                    answer_hash TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    expires_at INTEGER NOT NULL,
-                    consumed_at INTEGER
-                )"""
-            )
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS captcha_challenges (
+                        id TEXT PRIMARY KEY,
+                        answer_hash TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        consumed_at INTEGER
+                    )"""
+                )
+        except sqlite3.OperationalError as exc:
+            # The extended app shares a read-only auth volume; only the main
+            # app issues/verifies captchas, so schema setup is best effort.
+            if "readonly" not in str(exc).lower() and "read-only" not in str(exc).lower():
+                raise
 
     @contextmanager
     def _connect(self):

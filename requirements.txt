@@ -72,6 +72,10 @@ lxml_html_clean             # Fix for lxml.html.clean ImportError in newer lxml 
 # raster image, not SVG markup that spells the answer in <text> nodes.
 Pillow>=10.0.0
 
+# Password hashing (Argon2id); legacy PBKDF2 hashes still verify and are
+# transparently upgraded on login. Falls back to PBKDF2-SHA256 600k if absent.
+argon2-cffi>=23.1.0
+
 # Report template engine (Report Engine P0)
 jinja2>=3.1.0               # Jinja2 template engine for report rendering
 

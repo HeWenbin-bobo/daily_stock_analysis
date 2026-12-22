@@ -6,6 +6,7 @@ import importlib.util
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
@@ -17,6 +18,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 _ENV_CONFIGURED = False
 logger = logging.getLogger(__name__)
+
+# Minimum interval between auth-state refreshes across requests (seconds).
+_AUTH_STATE_REFRESH_TTL_SECONDS = 5.0
+_AUTH_STATE_LAST_REFRESH = [0.0]
 
 _MAIN_ROOT = Path(__file__).resolve().parents[3]
 _AUTH_MODULE_NAME = "dsa_shared_admin_auth"
@@ -64,9 +69,13 @@ def load_shared_auth():
     """Load only src.auth, without importing the main application's api package."""
     module = sys.modules.get(_AUTH_MODULE_NAME)
     if module is not None:
-        # The auth module caches its signing key after first use. Rotation by
-        # login/logout on the main app must invalidate the other process too.
-        module.refresh_auth_state()
+        # The main app may rewrite the auth DB (user changes, password resets)
+        # between requests. Refresh the cached auth state at most once per
+        # TTL instead of on every request to avoid reopening SQLite per call.
+        now = time.monotonic()
+        if now - _AUTH_STATE_LAST_REFRESH[0] >= _AUTH_STATE_REFRESH_TTL_SECONDS:
+            module.refresh_auth_state()
+            _AUTH_STATE_LAST_REFRESH[0] = now
         return module
     spec = importlib.util.spec_from_file_location(
         _AUTH_MODULE_NAME, _MAIN_ROOT / "src" / "auth.py"

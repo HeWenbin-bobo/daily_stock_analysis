@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 import hashlib
-import hmac
+import logging
 import secrets
 import sqlite3
 import threading
@@ -13,6 +13,17 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+from src.core.password_policy import (
+    hash_password as _policy_hash_password,
+    validate_password,
+    verify_password as _policy_verify_password,
+)
+
+logger = logging.getLogger(__name__)
+
+# Expired/revoked sessions are purged after this grace period (seconds).
+SESSION_RETENTION_SECONDS = 7 * 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -40,8 +51,23 @@ class AuthService:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        try:
+            self._init_schema()
+        except sqlite3.OperationalError as exc:
+            # The extended app mounts the shared auth directory read-only. A
+            # read-only store can still verify accounts and sessions; only
+            # schema writes and session GC must be skipped.
+            if "readonly" not in str(exc).lower() and "read-only" not in str(exc).lower():
+                raise
+            logger.debug("Auth store %s is read-only; skipping schema init", self.db_path)
+
+    def _init_schema(self) -> None:
         with self._connect() as conn:
-            conn.executescript(
+            self._ensure_schema(conn)
+            self._purge_expired_sessions(conn)
+
+    def _ensure_schema(self, conn) -> None:
+        conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS accounts (
                     id TEXT PRIMARY KEY,
@@ -65,8 +91,86 @@ class AuthService:
                     revoked_at INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS session_user ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS auth_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor_user_id TEXT,
+                    actor_username TEXT,
+                    action TEXT NOT NULL,
+                    target_user_id TEXT,
+                    target_username TEXT,
+                    outcome TEXT NOT NULL DEFAULT 'ok',
+                    detail TEXT,
+                    ip_address TEXT,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS auth_audit_created ON auth_audit_log(created_at);
                 """
             )
+
+    def record_audit(
+        self,
+        action: str,
+        *,
+        actor_user_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        target_user_id: Optional[str] = None,
+        target_username: Optional[str] = None,
+        outcome: str = "ok",
+        detail: Optional[str] = None,
+        ip_address: Optional[str] = None,
+    ) -> None:
+        """Append one authentication/account-management audit row (best effort)."""
+        try:
+            with self._connect() as conn:
+                # A database created by an older release may lack the audit
+                # table; ensure it here so the best-effort write still lands.
+                self._ensure_schema(conn)
+                conn.execute(
+                    "INSERT INTO auth_audit_log (actor_user_id, actor_username, action, "
+                    "target_user_id, target_username, outcome, detail, ip_address, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        actor_user_id, actor_username, action, target_user_id, target_username,
+                        outcome, detail, ip_address, int(time.time()),
+                    ),
+                )
+        except Exception:
+            # Audit must never break the auth flow.
+            pass
+
+    def list_audit(
+        self,
+        *,
+        action: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Return recent audit rows, newest first."""
+        conditions = []
+        params: list = []
+        if action:
+            conditions.append("action = ?")
+            params.append(action)
+        if actor_user_id is not None:
+            conditions.append("actor_user_id = ?")
+            params.append(actor_user_id)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(max(1, min(int(limit), 500)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM auth_audit_log {where} ORDER BY id DESC LIMIT ?", params
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _purge_expired_sessions(conn) -> int:
+        """Delete sessions expired/revoked longer than the retention window."""
+        cutoff = int(time.time()) - SESSION_RETENTION_SECONDS
+        result = conn.execute(
+            "DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+            (cutoff, cutoff),
+        )
+        return int(result.rowcount or 0)
 
     @contextmanager
     def _connect(self):
@@ -88,8 +192,16 @@ class AuthService:
         return conn
 
     @staticmethod
-    def _hash_password(password: str, salt: bytes) -> str:
-        return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000).hex()
+    def _hash_password(password: str, salt: bytes = b"") -> str:
+        """Hash with the current policy (Argon2id). ``salt`` is kept for signature compat."""
+        del salt
+        return _policy_hash_password(password)
+
+    @staticmethod
+    def _check_password_policy(password: str) -> None:
+        error = validate_password(password)
+        if error:
+            raise AuthError(error)
 
     @staticmethod
     def _token_hash(token: str) -> str:
@@ -110,8 +222,7 @@ class AuthService:
     def ensure_superadmin(self, username: str, password: str) -> Account:
         """Idempotent first-run bootstrap; never creates a second administrator."""
         username = self._validate_username(username)
-        if len(password) < 6:
-            raise AuthError("密码至少 6 位")
+        self._check_password_policy(password)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT id FROM accounts WHERE role = 'superadmin'").fetchone()
@@ -123,16 +234,21 @@ class AuthService:
             if conn.execute("SELECT 1 FROM accounts WHERE username = ?", (username,)).fetchone():
                 raise AuthError("用户名已存在")
             user_id = uuid.uuid4().hex
-            salt = secrets.token_bytes(32)
             now = int(time.time())
             conn.execute(
                 "INSERT INTO accounts VALUES (?, ?, 'superadmin', ?, ?, 1, 1, ?, ?, NULL)",
-                (user_id, username, salt.hex(), self._hash_password(password, salt), now, now),
+                (user_id, username, "", self._hash_password(password), now, now),
             )
             return Account(user_id, username, "superadmin", True)
 
     def import_superadmin(self, username: str, salt_hex: str, hash_hex: str) -> Account:
-        """Migrate the legacy PBKDF2 credential without changing the password."""
+        """Migrate the legacy PBKDF2 credential without changing the password.
+
+        The legacy format stores a 32-byte salt (hex) and a PBKDF2-SHA256 hash
+        (hex). They are wrapped into the versioned ``pbkdf2_sha256$<iter>$<salt>$<hash>``
+        form so later logins verify through the shared policy module and
+        transparently upgrade to Argon2id.
+        """
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT id FROM accounts WHERE role = 'superadmin'").fetchone()
@@ -142,9 +258,14 @@ class AuthService:
                 raise AuthError("迁移管理员用户名已被普通账号占用")
             user_id = uuid.uuid4().hex
             now = int(time.time())
+            legacy_hash = (
+                f"pbkdf2_sha256$100000${salt_hex}${hash_hex}"
+                if salt_hex and hash_hex and not hash_hex.startswith("$")
+                else hash_hex
+            )
             conn.execute(
                 "INSERT INTO accounts VALUES (?, ?, 'superadmin', ?, ?, 1, 1, ?, ?, NULL)",
-                (user_id, username, salt_hex, hash_hex, now, now),
+                (user_id, username, "", legacy_hash, now, now),
             )
             return Account(user_id, username, "superadmin", True)
 
@@ -156,29 +277,40 @@ class AuthService:
             ).fetchone()
             if not row or not row["is_active"]:
                 return None
-            actual = self._hash_password(password, bytes.fromhex(row["salt"]))
-            if not hmac.compare_digest(actual, row["password_hash"]):
+            ok, needs_rehash = _policy_verify_password(password, row["password_hash"], row["salt"] or "")
+            if not ok:
                 return None
-            conn.execute("UPDATE accounts SET last_login_at = ? WHERE id = ?", (int(time.time()), row["id"]))
+            now = int(time.time())
+            try:
+                if needs_rehash:
+                    conn.execute(
+                        "UPDATE accounts SET salt = '', password_hash = ?, updated_at = ? WHERE id = ?",
+                        (_policy_hash_password(password), now, row["id"]),
+                    )
+                conn.execute("UPDATE accounts SET last_login_at = ? WHERE id = ?", (now, row["id"]))
+            except sqlite3.OperationalError as exc:
+                # Read-only shared auth volume (extended app): verification is
+                # still valid, only the bookkeeping write is skipped.
+                if "readonly" not in str(exc).lower() and "read-only" not in str(exc).lower():
+                    raise
+                logger.debug("Auth store is read-only; skipped login bookkeeping")
             return self._account(conn, row["id"])
 
     def create_user(self, actor_id: str, username: str, password: str, role: str = "user") -> Account:
         if role != "user":
             raise AuthError("系统只允许唯一超级管理员，新用户必须为普通角色")
         username = self._validate_username(username)
-        if len(password) < 6:
-            raise AuthError("密码至少 6 位")
+        self._check_password_policy(password)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_superadmin(conn, actor_id)
             if conn.execute("SELECT 1 FROM accounts WHERE username = ?", (username,)).fetchone():
                 raise AuthError("用户名已存在")
             user_id = uuid.uuid4().hex
-            salt = secrets.token_bytes(32)
             now = int(time.time())
             conn.execute(
                 "INSERT INTO accounts VALUES (?, ?, 'user', ?, ?, 1, 1, ?, ?, NULL)",
-                (user_id, username, salt.hex(), self._hash_password(password, salt), now, now),
+                (user_id, username, "", self._hash_password(password), now, now),
             )
             return Account(user_id, username, "user", True)
 
@@ -230,22 +362,21 @@ class AuthService:
             conn.execute("DELETE FROM accounts WHERE id = ?", (user_id,))
 
     def reset_password(self, actor_id: str, user_id: str, password: str) -> None:
-        if len(password) < 6:
-            raise AuthError("密码至少 6 位")
+        self._check_password_policy(password)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_superadmin(conn, actor_id)
             self._set_password(conn, user_id, password)
 
     def change_password(self, user_id: str, current: str, new: str) -> None:
-        if len(new) < 6:
-            raise AuthError("密码至少 6 位")
+        self._check_password_policy(new)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM accounts WHERE id = ?", (user_id,)).fetchone()
             if not row or not row["is_active"]:
                 raise AuthError("账号不可用")
-            if not hmac.compare_digest(self._hash_password(current, bytes.fromhex(row["salt"])), row["password_hash"]):
+            ok, _ = _policy_verify_password(current, row["password_hash"], row["salt"] or "")
+            if not ok:
                 raise AuthError("当前密码错误")
             self._set_password(conn, user_id, new)
 
@@ -253,11 +384,10 @@ class AuthService:
     def _set_password(conn, user_id: str, password: str) -> None:
         if not conn.execute("SELECT 1 FROM accounts WHERE id = ?", (user_id,)).fetchone():
             raise AuthError("用户不存在")
-        salt = secrets.token_bytes(32)
         now = int(time.time())
         conn.execute(
             "UPDATE accounts SET salt = ?, password_hash = ?, session_version = session_version + 1, updated_at = ? WHERE id = ?",
-            (salt.hex(), AuthService._hash_password(password, salt), now, user_id),
+            ("", AuthService._hash_password(password), now, user_id),
         )
         conn.execute("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", (now, user_id))
 

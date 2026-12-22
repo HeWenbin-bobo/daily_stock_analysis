@@ -52,7 +52,7 @@ export const ChangePasswordCard: React.FC = () => {
       setError(t('settings.changePasswordRequiredNew'));
       return;
     }
-    if (newPassword.length < 6) {
+    if (newPassword.length < 8) {
       setError(t('settings.changePasswordShort'));
       return;
     }

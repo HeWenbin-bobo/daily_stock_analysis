@@ -807,7 +807,7 @@ const settingsHelpZhCN: SettingsHelpMap = {
   'settings.system.ADMIN_AUTH_ENABLED': {
     title: 'Web 登录保护',
     summary: '启用 WebUI 管理员密码保护。',
-    usage: '请通过 WebUI 的认证设置入口启用或关闭；忘记密码可运行 python -m src.auth reset_password。',
+    usage: '多用户模式下认证始终开启，不能通过网页关闭；仅可在 .env 显式设 ADMIN_AUTH_ENABLED=false 关闭（受控本地/纯 API 部署）。忘记密码可运行 python -m src.auth reset_password。',
     valueNotes: ['直连公网、局域网共享或反向代理部署时建议启用。', '该字段在通用配置页仅作说明展示，避免绕过认证设置流程。'],
     impact: ['影响 WebUI 登录、设置页访问和管理操作保护。'],
     notes: ['启用前请确认部署环境可以持久化认证数据；手动改 .env 后需要重启进程或使用认证设置流程刷新状态。'],
@@ -2169,7 +2169,7 @@ const settingsHelpEnUS: SettingsHelpMap = {
   'settings.system.ADMIN_AUTH_ENABLED': {
     title: 'Web Login Protection',
     summary: 'Enables admin password protection for WebUI.',
-    usage: 'Use the WebUI auth settings entry to enable or disable this. Reset with python -m src.auth reset_password if needed.',
+    usage: 'Multi-user mode keeps authentication always on; it cannot be disabled from the web UI. Only an explicit ADMIN_AUTH_ENABLED=false in .env disables it (controlled local/API-only installs). Reset with python -m src.auth reset_password if needed.',
     valueNotes: ['Recommended for public, shared LAN, or reverse-proxy deployments.', 'This field is shown read-only in the generic config page to avoid bypassing the auth settings flow.'],
     impact: ['Affects WebUI login, settings access, and admin operations.'],
     notes: ['Make sure auth data is persisted in the deployment environment. Manual .env edits require a process restart or the auth settings flow to refresh state.'],
