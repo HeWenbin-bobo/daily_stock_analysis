@@ -72,6 +72,8 @@
 | [项目进度：融合上游 v3.37.0（2026-12-21）](progress/project-progress-2026-12-21.md) | 合并 upstream/main 215 提交（ef44660f→793ab637）：42 个冲突解决（LiteLLM 移除/多用户认证保留/AGENTS.md 重构/api_spec 重生成/CI 上游结构/前端多用户登录）；11081 后端 + 1883 前端 + 1131 扩展测试；文件整理（进度文档归档 docs/progress/、清理 11MB 探针日志） |
 | [项目进度：多用户登录 + Docker 部署 + 安全加固收官 2026-11-20](progress/project-progress-2026-11-20.md) | 上游同步 29 提交、多用户认证、SSRF 加固、用户隔离、5-20 轮探索修复；1131 测试通过、46 条 CHANGELOG；含验证情况、未验证项、风险点与回滚方式 |
 | [多用户登录与 Docker 部署进展](progress/multiuser-docker-progress.md) | 本次改造的范围、验收证据、已知边界与回滚方式 |
+| [用户系统升级研究](progress/user-system-upgrade-research.md) | 现状盘点（账号/会话/拦截/数据归属）、12 项问题（旧凭据迁移死路、bootstrap 顺序、主应用无数据归属等）、分阶段升级路线与待决策项 |
+| [项目进度：用户系统升级（真多租户）+ 扩展应用 Docker 探索 2026-12-22](progress/project-progress-2026-12-22.md) | 认证层治理（Argon2id/8 位/审计/会话 GC/只读认证卷）+ 主应用真多租户（7 表 user_id + watchlist_items + 全接口按会话过滤）+ 扩展端 Docker 探索 14 项修复；扩展 1136 + 主应用定向 410/240/71 测试通过、双镜像 healthy、agent-browser 全页签 |
 | [项目进度：扩展应用安全加固与隔离收尾 2026-11-19](progress/project-progress-2026-11-19.md) | 第 17-20 轮探索：14 项修复（用户隔离收尾 8、SSRF 三层缺口 2、输入护栏 2、资源/审计 2），1131 测试通过、容器/宿主 md5 DIFF=0、容器内跨用户 E2E 验证；含已知边界与回滚方式 |
 | [stock_analysis/v1 退役记录](progress/stock-analysis-v1-retirement.md) | 旧独立工具的功能去向对照表，以及为退役补齐的 Finnhub 与股票搜索 |
 | [探索模式第 5 轮修复记录](progress/exploration-round5-extended.md) | 降级不可诊断、无数据假结论、空 body 触发重活等缺陷的修复与验证 |

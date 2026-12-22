@@ -259,7 +259,12 @@ CI 通过只能说明自动检查通过，不能替代人工语义收敛，也�
 - 用户报"无响应/空结果"时先复现服务端真实请求，再查前端显示链路——两边都可能吞错误。
 - **多用户鉴权：会话是唯一身份来源**。启用认证后，`request.state.current_user` 由可撤销会话解析而来，`X-User-Id`、payload 的 `user_id`、前端存的 `userId` 都只是「申请人」，不能作为身份。写接口一律 `_owner_scope_user_id()`，读接口一律 `_read_scope_user_id()`；显式声明他人身份返回 403（超管可跨用户），不得静默改写成自己、也不得静默放行。
 - **列表接口的默认值就是全部数据**：分页/过滤参数缺省时最容易泄露他人数据。新增读接口时先问「不传过滤条件会返回谁的记录」，并在会话态强制收窄。
+- **超管读视图与主应用语义一致**：主应用 `read_scope_user_id` 对超管返回 `None`（不过滤、可跨用户）；扩展端 `_read_scope_user_id` 也必须对超管默认返回 `None`（未声明 `user_id` 时），不要回落到超管自身 id——否则超管审计时只能看到自己，和主应用相反。
+- **全局共享资源的写/管理操作仅超管**：大盘复盘（`market_reviews` 全局表）、`data/cache/clear`、`hyperopt/cleanup`、`cron/jobs` 这类跨用户生效的端点，在认证启用时必须加超管守卫（`_require_superadmin`），本地模式（`ADMIN_AUTH_ENABLED=false`）保持旧行为；`cron/run-log` 普通用户只看自己 job 的日志。
+- **分页 offset 必须 clamp**：`(page - 1) * page_size` 在 `page` 为 10^21 级大整数时会溢出 SQLite 64 位整数（`OverflowError` → 500）。所有 repo 的 offset 统一 `min(..., 2**63 - 1)`，并在端点层或 repo 层对超大页码返回空页而不是报错。
+- **聚合视图的每个块都要按 owner 收窄**：`StockProfileService` 这类把多来源拼在一起的读接口（research/portfolio/monitors 等块），只给其中一个块加 `user_id` 过滤不够——逐个块核对数据来源，`get_profile(user_id=...)` 透传到每个查询，无会话/超管不传参数以保持旧契约。
 - **共享认证目录必须只读、业务库必须可写**：扩展/子应用复用主应用账户库时，用独立环境变量（如 `V4_MAIN_DATABASE_PATH`）在主项目模块导入**之前**固定业务库路径，避免根 `.env` 的 `DATABASE_PATH` 把业务写入只读认证卷。派生自上游配置的路径只在运行时推导。
+- **只读认证卷上的写操作必须 best-effort**：扩展端挂载的 `auth_accounts.db` 是只读的，`AuthService.__init__` / `CaptchaService.__init__` 的建表与 GC、`authenticate` 的 `last_login_at` / 重哈希写入、`record_audit` 的插入都可能撞 `attempt to write a readonly database`。捕获只读 `OperationalError` 并跳过（或忽略审计写入），不要让它把登录/会话校验打成 500；`record_audit` 写入前先 `_ensure_schema`，老库缺 `auth_audit_log` 表时也能落审计。
 - **数值入口与上游 schema 对齐**：手写端点（非 Pydantic）容易漏掉主项目 schema 里的上/下限（如 P0 的 `amount≤1e12`、`price≤1e9`）。复制业务逻辑时同步复制边界，并为每个入口写一条边界回归。
 - **参数校验先于资源查询**：端点里「查账户/查资源」应排在纯参数校验之后，否则非法输入会因资源查不到而返回 404/403，把 400 的语义吞掉，并让错误码随数据状态漂移。
 - **"可配置但未接线"是缺陷，不是功能缺失**：上游服务层支持的语义（如入金流水、早停）若在调用侧没有入口，用户看到的就是错误结果（现金永远为负）。新增页面时逐项核对下游能力是否都有入口。
@@ -301,7 +306,9 @@ CI 通过只能说明自动检查通过，不能替代人工语义收敛，也�
 - **测试结果必须在报告前重新确认**：`pytest ... | tail -3` 这类管道只取尾部时，如果日志里有告警/降级输出，汇总行可能被挤掉；要看到 `=== N passed ===` 行才算数，拿不到就重跑并 `grep -E "passed|failed"`。
 - **一次性状态的归档**：被取代的过程文档（如已完结的 loop 状态、旧轮次记录）移入 `docs/` 保留历史，不要留在代码目录（如 `update_version/`）里让人误以为是活的配置。
 - **进度/过程文档统一放 `docs/progress/`**：`project-progress-*.md`、`exploration-*.md`、`multiuser-docker-progress.md`、`stock-analysis-v1-retirement.md`、`update-version-loop-state-*.md` 归入 `docs/progress/`，与上游 docs 顶层文件分开；移动后同步 `docs/INDEX.md` 链接和文档内相对链接（`../CHANGELOG.md`、`../../update_version/README.md`）。
-- **本机探针日志不入库**：`logs/` 下 `explore_*`/`final_*`/`uv_*`/`verify*`/`*_e2e_*.log` 是一次性取证产物（gitignored），可清理；保留运行时 `stock_analysis*.log`/`api_server*.log` 与当次全量测试日志（如 `logs/_pytest_full_YYYYMMDD.txt`）。
+- **本机探针日志不入库**：`logs/` 下 `explore_*`/`final_*`/`uv_*`/`verify*`/`*_e2e_*.log` 是一次性取证产物（gitignored），可清理；保留运行时 `stock_analysis*.log`/`api_server*.log` 与当次全量测试日志（如 `logs/_pytest_full_YYYYMMDD.txt`）。`logs/_docker_build_*.log`、`logs/_ext_tests_*.txt`、`logs/_main_targeted_*.txt` 等一次性构建/测试日志验证完即删。
+- **扩展端 `dist/` 重建后必须清理旧 hash 资产**：`update_version/frontend/dist/assets/` 里的文件名带内容 hash，每次 `npm run build` 都会换新名；旧 JS/CSS 必须从磁盘删除并让 `git status` 显示 `D`（同时 `index.html` 的引用与新文件同步）。残留的旧 bundle 会被 git 当成新增未跟踪文件或遗留资产。
+- **扩展端嵌套 `.omc/` 运行态清理**：`api/v1/endpoints/.omc`、`docs/.omc`、`update_version/**/.omc` 等目录是 OMC 工具在工作目录下自动创建的运行态（`state/`、`sessions/`），gitignored；整理工作树时 `rm -rf` 这些嵌套 `.omc/state` 与 `.omc/sessions`（保留根 `.omc/notepad.md` 与 `.omc/project-memory.json`、`update_version/frontend/.omc/project-memory.json` 这三个已跟踪文件）。
 
 ## 12. 探索模式（用户说"进入探索模式"即自动执行）
 

@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [修复] 扩展端只读认证卷：`AuthService` / `CaptchaService` 在只读 `auth_accounts.db` 上初始化不再抛 `attempt to write a readonly database`；扩展端登录校验、会话解析恢复可用，登录记账写入 best-effort 跳过。
+- [修复] 扩展端全局资源越权：大盘复盘删除、`data/cache/clear`、`hyperopt/cleanup`、`cron/jobs` 在认证启用时仅超管可执行；`cron/run-log` 普通用户仅见自己的任务日志；`backtest/compare-results` 校验结果归属；`/llm/chat` 与 `technical/llm-insight` 的用量归到会话用户；超管读视图改为可跨用户（审计/持仓/告警）。
+- [修复] 主应用超大页码（`page=999999999999999999999`）导致 SQLite 偏移溢出 500：history / alerts / portfolio 流水 / decision signals 各查询的 offset 统一 clamp。
+- [修复] 主应用个股档案聚合（research/portfolio/monitors 块）与决策信号懒回填、`holding_only` 持仓过滤按会话 owner 收窄，普通用户不再看到他人报告/持仓/告警规则。
+- [改进] 扩展端超管设置页同时展示 LLM 设置与个人账号（改密）卡片；非超管不再显示大盘复盘删除按钮；改密失败也写入认证审计。
+- [安全] 主应用多用户数据隔离（真多租户）：`analysis_history`、`alert_rules`/`alert_triggers`、`decision_signals`、`llm_usage`、`screening_runs`、`chat_session_states` 增加 `user_id` 归属列，新增按用户自选表 `watchlist_items`；历史/组合/告警/决策信号/任务/Agent 会话/用量/选股/回测/自选接口全部按会话身份过滤，普通用户互相不可见，超管可跨用户，旧数据归 `''` 遗留桶（仅超管可见）。写操作校验资源归属，越权返回 403。
+- [安全] 密码策略升级：最小长度 6→8 位；哈希从 PBKDF2-SHA256 100k 升级为 Argon2id（`argon2-cffi`），旧 PBKDF2 哈希仍可校验并在登录时透明重哈希；旧版 `.admin_password_hash` 安装首次登录自动迁移超管并保留原密码。
+- [修复] 首次初始化顺序：验证码校验先于超管创建，错误验证码不再落库账号；登录端点修复旧凭据迁移路径与前端确认密码框的判定不一致。
+- [改进] 会话表增加过期/撤销记录清理（7 天保留期）；扩展端共享认证状态按 5 秒 TTL 刷新，不再每请求重建 AuthService；`src/auth.py` 删除重复 `verify_session` 定义。
+- [改进] `ADMIN_AUTH_ENABLED` 配置元数据默认值与帮助文案对齐运行时（默认开启，多用户模式网页不可关闭）。
 - [安全] PDF 分析报告端点横向越权（两条路径都修）：`POST /hot-analysis/pdf-report` 此前完全没有 `request` 参数，按 `run_id` 直读全表——枚举 id 即可导出他人分析（含持仓、评分、LLM 原文）的 PDF；补归属收窄时又发现「不传 run_id 取最新一条」的分支同样未收窄。现两条路径都按会话归属过滤。
 - [修复] 双指标策略永不交易：`ema(12) vs ma(20)` 这类 DSL 的按需补算循环用 `compare_period` 覆盖了左侧 `period`，左侧序列从未生成，回测"成功"但 0 笔交易、hyperopt 还把它当作合法参数组合。现在两组指标都算。
 - [修复] hyperopt 把 `sharpe=0.0` 判成最差参数：`-metrics["sharpe"] if metrics["sharpe"] else MAX_LOSS` 把无波动的 flat 策略（合法结果）当成缺失值，TPE 因此优先挑稳步亏损的参数。改为 `is not None` 判断。

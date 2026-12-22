@@ -64,7 +64,7 @@ docker-compose -f ./docker/docker-compose.yml ps
 
 启动成功后，在浏览器输入 `http://服务器公网IP:8000`。首次打开会先进入唯一超级管理员初始化页，设置管理员密码并完成图片验证码后登录。之后可在「系统设置 > 用户管理」创建普通用户；系统不开放公开注册，登录和管理员创建用户都需要一次性人机校验。普通用户登录后才能进入主页面，用户管理与全局系统设置仅超管可访问。
 
-禁用、重置密码或删除普通用户后，该用户的旧会话立即失效；退出登录只撤销当前会话，不影响其他用户。超管不能删除、禁用或降级。忘记超管密码时，在服务器执行 `python -m src.auth reset_password`；容器部署则执行 `docker exec -it stock-server python -m src.auth reset_password`。
+禁用、重置密码或删除普通用户后，该用户的旧会话立即失效；退出登录只撤销当前会话，不影响其他用户。超管不能删除、禁用或降级。密码至少 8 位，使用 Argon2id 哈希（旧 PBKDF2 哈希登录时自动升级）。普通用户之间的分析历史、自选、组合、告警、决策信号、任务、Agent 会话、LLM 用量、选股与回测数据互相隔离，超管可跨用户查看；升级前无归属的旧数据归入遗留桶，仅超管可见。忘记超管密码时，在服务器执行 `python -m src.auth reset_password`；容器部署则执行 `docker exec -it stock-server python -m src.auth reset_password`。
 
 认证默认开启。仅限另有可信反向代理认证、纯本地或纯 API/定时部署时，可在 `.env` 显式配置 `ADMIN_AUTH_ENABLED=false`；公网可访问的 Web 服务不要关闭。账号、密码哈希和会话记录保存在 `data/auth_accounts.db`，请与业务数据库一起备份并限制访问。API 调用使用 Cookie，不支持 Bearer Token；不经过浏览器的客户端需使用登录接口建立会话，或在受控环境显式关闭认证。如果打不开，记得先在云服务器控制台的「安全组」里放行 8000 端口。
 
